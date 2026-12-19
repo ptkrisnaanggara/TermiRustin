@@ -12,10 +12,10 @@
       {
         "label": "main",
         "title": "TermiRustin",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 900,
-        "minHeight": 560
+        "width": 1380,
+        "height": 880,
+        "minWidth": 1000,
+        "minHeight": 620
       }
     ],
     "security": {

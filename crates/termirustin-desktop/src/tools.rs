@@ -191,10 +191,13 @@ pub fn import_ssh_config() -> R<ImportResult> {
 /// Generate a key if needed, install it on the server, and use it from
 /// now on (moves a password login to key login).
 #[tauri::command]
-pub async fn install_key(app: AppHandle, name: String) -> R<String> {
-    let key = paths::ssh_dir()
-        .ok_or("no home directory")?
-        .join("id_ed25519_termirustin");
+pub async fn install_key(app: AppHandle, name: String, key: Option<String>) -> R<String> {
+    let key = match key {
+        Some(k) => paths::expand_tilde(&k),
+        None => paths::ssh_dir()
+            .ok_or("no home directory")?
+            .join("id_ed25519_termirustin"),
+    };
     if !key.exists() {
         keys::generate_ed25519(
             &key,
@@ -214,6 +217,71 @@ pub async fn install_key(app: AppHandle, name: String) -> R<String> {
         "Installed {} on {name}; the connection now uses this key.",
         keys::public_path(&key).display()
     ))
+}
+
+/// Keys in ~/.ssh, with the connections that use each.
+#[derive(Serialize)]
+pub struct KeyView {
+    #[serde(flatten)]
+    info: keys::KeyInfo,
+    used_by: Vec<String>,
+}
+
+#[tauri::command]
+pub fn keys_list() -> R<Vec<KeyView>> {
+    let dir = paths::ssh_dir().ok_or("no home directory")?;
+    let store = load_store()?;
+    Ok(keys::list(&dir)
+        .into_iter()
+        .map(|info| {
+            let used_by = store
+                .connections
+                .iter()
+                .filter(|c| c.identity_file.as_deref() == Some(info.path.as_path()))
+                .map(|c| c.name.clone())
+                .collect();
+            KeyView { info, used_by }
+        })
+        .collect())
+}
+
+/// Generate a new Ed25519 key in ~/.ssh.
+#[tauri::command]
+pub fn key_generate(name: String, comment: Option<String>) -> R<String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+        return Err("use a plain file name, such as id_ed25519_work".into());
+    }
+    let path = paths::ssh_dir().ok_or("no home directory")?.join(name);
+    let comment = comment
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| format!("{}@termirustin", termirustin_core::profile::default_user()));
+    keys::generate_ed25519(&path, comment.trim()).map_err(err)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The public half of a key, to copy somewhere.
+#[tauri::command]
+pub fn key_public(path: String) -> R<String> {
+    keys::read_public(&keys::public_path(std::path::Path::new(&path))).map_err(err)
+}
+
+/// OS, kernel, CPU and memory of a server.
+#[tauri::command]
+pub async fn server_specs(app: AppHandle, name: String) -> R<monitor::Specs> {
+    let s = session(&app, &name).await?;
+    monitor::specs(&s).await.map_err(err)
+}
+
+/// Names of the servers with an open connection.
+#[tauri::command]
+pub async fn connected(state: State<'_, AppState>) -> R<Vec<String>> {
+    let map = state.sessions.lock().await;
+    Ok(map
+        .iter()
+        .filter(|(_, s)| !s.is_closed())
+        .map(|(n, _)| n.clone())
+        .collect())
 }
 
 /// Disconnect from a server (its open terminals end too).

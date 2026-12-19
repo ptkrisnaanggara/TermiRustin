@@ -107,3 +107,94 @@ mod tests {
         assert!(cmd.contains(r"'ssh-ed25519 AAAA me'\''s key'"));
     }
 }
+
+/// A public key found on this computer.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KeyInfo {
+    /// The private key's path (the `.pub` file without its extension).
+    pub path: PathBuf,
+    pub name: String,
+    /// "ED25519", "RSA 4096", "ECDSA P-256", …
+    pub algorithm: String,
+    /// SHA-256 fingerprint as printed by `ssh-keygen -lf`.
+    pub fingerprint: String,
+    pub comment: String,
+    /// Whether the private key file is next to the public key.
+    pub has_private: bool,
+}
+
+/// Describe one OpenSSH public key line.
+pub fn describe_public(line: &str) -> Result<(String, String, String)> {
+    use russh::keys::ssh_key::{Algorithm, HashAlg, PublicKey, public::KeyData};
+    let key = PublicKey::from_openssh(line.trim()).context("not an OpenSSH public key")?;
+    let algorithm = match key.key_data() {
+        KeyData::Rsa(rsa) => format!("RSA {}", rsa.key_size()),
+        KeyData::Ecdsa(e) => format!("ECDSA {}", e.curve()),
+        _ => match key.algorithm() {
+            Algorithm::Ed25519 => "ED25519".to_string(),
+            other => other.as_str().to_uppercase(),
+        },
+    };
+    Ok((
+        algorithm,
+        key.fingerprint(HashAlg::Sha256).to_string(),
+        key.comment().to_string(),
+    ))
+}
+
+/// Every readable `*.pub` key in `dir`, sorted by name.
+pub fn list(dir: &Path) -> Vec<KeyInfo> {
+    let mut out = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("pub") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok((algorithm, fingerprint, comment)) = describe_public(&text) else {
+            continue;
+        };
+        let private = path.with_extension("");
+        out.push(KeyInfo {
+            name: private
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            has_private: private.exists(),
+            path: private,
+            algorithm,
+            fingerprint,
+            comment,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn lists_generated_keys() {
+        let dir = std::env::temp_dir().join(format!("trs-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        generate_ed25519(&dir.join("id_test"), "me@test").unwrap();
+        std::fs::write(dir.join("junk.pub"), "not a key").unwrap();
+        let keys = list(&dir);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "id_test");
+        assert_eq!(keys[0].algorithm, "ED25519");
+        assert_eq!(keys[0].comment, "me@test");
+        assert!(keys[0].fingerprint.starts_with("SHA256:"));
+        assert!(keys[0].has_private);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

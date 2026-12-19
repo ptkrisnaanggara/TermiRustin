@@ -423,3 +423,81 @@ mod tests {
         assert_eq!(human_duration(93784.0), "1d 2h 3m");
     }
 }
+
+/// Static facts about a server, for the "Server specs" view. Every field is
+/// best effort: an empty string means the server did not say.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Specs {
+    /// `ID` from /etc/os-release, e.g. "ubuntu", "debian", "alpine".
+    pub os_id: String,
+    /// `PRETTY_NAME`, e.g. "Ubuntu 24.04.1 LTS".
+    pub os_name: String,
+    pub kernel: String,
+    pub arch: String,
+    pub hostname: String,
+    pub cpu_model: String,
+    pub cpus: u32,
+    pub mem_total_kb: u64,
+    /// systemd-detect-virt's answer ("kvm", "docker", "none", …).
+    pub virtualization: String,
+}
+
+const SPECS_SCRIPT: &str = r#"
+. /etc/os-release 2>/dev/null
+echo "id=$ID"
+echo "name=$PRETTY_NAME"
+echo "kernel=$(uname -sr)"
+echo "arch=$(uname -m)"
+echo "hostname=$(hostname 2>/dev/null || uname -n)"
+echo "cpu=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+echo "cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+echo "mem=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)"
+echo "virt=$(systemd-detect-virt 2>/dev/null)"
+"#;
+
+/// Read the server's OS, kernel, CPU and memory size (one exec, read-only).
+pub async fn specs(session: &crate::SshSession) -> Result<Specs> {
+    let out = session.exec(SPECS_SCRIPT).await?;
+    Ok(parse_specs(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn parse_specs(text: &str) -> Specs {
+    let mut s = Specs::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim().trim_matches('"').to_string();
+        match k {
+            "id" => s.os_id = v.to_lowercase(),
+            "name" => s.os_name = v,
+            "kernel" => s.kernel = v,
+            "arch" => s.arch = v,
+            "hostname" => s.hostname = v,
+            "cpu" => s.cpu_model = v,
+            "cpus" => s.cpus = v.parse().unwrap_or(0),
+            "mem" => s.mem_total_kb = v.parse().unwrap_or(0),
+            "virt" => s.virtualization = v,
+            _ => {}
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod specs_tests {
+    #[test]
+    fn parses_specs() {
+        let s = super::parse_specs(
+            "id=ubuntu\nname=Ubuntu 24.04.1 LTS\nkernel=Linux 6.8.0\narch=x86_64\n\
+             hostname=web-1\ncpu=AMD EPYC 7B13\ncpus=8\nmem=16318412\nvirt=kvm\n",
+        );
+        assert_eq!(s.os_id, "ubuntu");
+        assert_eq!(s.os_name, "Ubuntu 24.04.1 LTS");
+        assert_eq!(s.cpus, 8);
+        assert_eq!(s.mem_total_kb, 16318412);
+        assert_eq!(s.virtualization, "kvm");
+        let empty = super::parse_specs("cpus=\nmem=\n");
+        assert_eq!(empty.cpus, 0);
+    }
+}

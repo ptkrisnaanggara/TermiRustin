@@ -8,7 +8,7 @@ window.addEventListener("error", (e) => {
   const t = document.getElementById("toasts");
   if (t) t.append(Object.assign(document.createElement("div"), { className: "toast bad", textContent: "Internal error: " + e.message }));
 });
-window.addEventListener("unhandledrejection", (e) => window.__errors.push("promise: " + (e.reason && e.reason.message || e.reason)));
+window.addEventListener("unhandledrejection", (e) => window.__errors.push("promise: " + ((e.reason && e.reason.message) || e.reason)));
 
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
@@ -30,7 +30,7 @@ function h(tag, attrs = {}, ...children) {
     else if (k === "html") el.innerHTML = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of children.flat()) {
+  for (const c of children.flat(Infinity)) {
     if (c === null || c === undefined || c === false) continue;
     el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
@@ -38,23 +38,34 @@ function h(tag, attrs = {}, ...children) {
 }
 /** Replace an element's children, skipping null/false like h() does. */
 function fill(el, ...children) {
-  el.replaceChildren(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  el.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
 }
 function bytes(n) {
   if (!Number.isFinite(n)) return "—";
-  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return (i === 0 ? n.toFixed(0) : n.toFixed(1)) + " " + u[i];
+  return (i === 0 ? n.toFixed(0) : n.toFixed(n < 10 ? 2 : 1)) + " " + u[i];
 }
 function duration(s) {
   s = Math.floor(s);
   const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m`;
 }
+function ago(date) {
+  const s = (Date.now() - new Date(date).getTime()) / 1000;
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
+function clock(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
 function status(text) { $("#status-text").textContent = text || ""; }
 function toast(text, kind = "") {
-  const el = h("div", { class: "toast " + kind }, text);
+  const el = h("div", { class: "toast " + kind }, h("div", {}, text));
   $("#toasts").append(el);
   setTimeout(() => el.remove(), kind === "bad" ? 9000 : 5000);
 }
@@ -90,12 +101,104 @@ function joinLocal(dir, name) {
   }
   return dir.endsWith(sep) ? dir + name : dir + sep + name;
 }
+const baseName = (p) => p.split(/[\\/]/).pop();
+function perms(kind, mode) {
+  if (mode === null || mode === undefined) return "";
+  const t = kind === "dir" ? "d" : kind === "symlink" ? "l" : "-";
+  let s = t;
+  for (let i = 8; i >= 0; i--) s += (mode >> i) & 1 ? "rwx"[(8 - i) % 3] : "-";
+  return s;
+}
 
-// ---------- modal ----------
+// ---------- icons (simple strokes, drawn for this app) ----------
+
+const ICONS = {
+  server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>',
+  terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 10 3 2.5L7 15M12.5 15H17"/>',
+  folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/>',
+  box: '<path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>',
+  scroll: '<path d="M7 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M9 9h6M9 13h6M9 17h3"/>',
+  activity: '<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>',
+  shield: '<path d="M12 3 5 6v5c0 4.5 3 8.3 7 10 4-1.7 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/>',
+  key: '<circle cx="7.5" cy="14.5" r="3.5"/><path d="m10 12 9-9M15.5 6.5l2.5 2.5M13 9l2 2"/>',
+  code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/>',
+  sparkles: '<path d="M12 3.5 13.8 9l5.7 1.8-5.7 1.8L12 18.2l-1.8-5.6L4.5 10.8 10.2 9z"/><path d="M19 3v3M17.5 4.5h3"/>',
+  cloud: '<path d="M7 18a4 4 0 0 1-.5-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9z"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M4.2 6.6l2 1.2M17.8 16.2l2 1.2M4.2 17.4l2-1.2M17.8 7.8l2-1.2"/><circle cx="12" cy="12" r="7"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  download: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/>',
+  upload: '<path d="M12 20V9M7.5 13.5 12 9l4.5 4.5M5 5h14"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
+  star: '<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.8l-5.2 2.8 1-5.8-4.3-4.1 5.9-.9z"/>',
+  list: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 10h18M3 15h18"/>',
+  file: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>',
+  up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13"/>',
+  edit: '<path d="m4 20 1-4L16 5l3 3L8 19z"/>',
+  power: '<path d="M12 3v9"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  clipboard: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1"/>',
+  record: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="3" fill="currentColor"/>',
+  play: '<path d="M7 4.5v15L19 12z" fill="currentColor"/>',
+  pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  history: '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4h4M12 8v4l3 2"/>',
+  cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 10h4v4h-4zM9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  wave: '<path d="M4.5 9a10 10 0 0 1 15 0M7 12a6.5 6.5 0 0 1 10 0M9.5 15a3 3 0 0 1 5 0"/><circle cx="12" cy="18" r=".8" fill="currentColor"/>',
+  bot: '<rect x="4.5" y="8" width="15" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M2.5 13v2M21.5 13v2"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/>',
+};
+function icon(name, cls = "") {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("class", "i " + cls);
+  s.innerHTML = ICONS[name] || "";
+  return s;
+}
+
+// ---------- theme ----------
+
+const theme = {
+  get: () => localStorage.getItem("trs.theme") || "system",
+  set(v) { localStorage.setItem("trs.theme", v); this.apply(); },
+  apply() {
+    document.documentElement.dataset.theme = this.get();
+    for (const t of terms()) t.term.options.theme = termTheme();
+    if (player.term) player.term.options.theme = termTheme();
+  },
+  dark() {
+    const v = this.get();
+    return v === "dark" || (v === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+  },
+};
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => theme.apply());
+
+const termThemes = {
+  light: {
+    background: "#fbfbfc", foreground: "#24252b", cursor: "#2f6fdf", cursorAccent: "#fbfbfc", selectionBackground: "#c9dafb",
+    black: "#24252b", red: "#c9373c", green: "#2a8a3e", yellow: "#a46b00", blue: "#2563c9", magenta: "#8a3fb8", cyan: "#13819a", white: "#7a7d89",
+    brightBlack: "#5c5f6b", brightRed: "#e0484d", brightGreen: "#34a14a", brightYellow: "#bd8000", brightBlue: "#3a7be0", brightMagenta: "#a056cf", brightCyan: "#1a99b5", brightWhite: "#9ea1ad",
+  },
+  dark: {
+    background: "#1b1b1f", foreground: "#dcdde3", cursor: "#6ea2ef", cursorAccent: "#1b1b1f", selectionBackground: "#3a4a6b",
+    black: "#2a2b31", red: "#ef6b6f", green: "#7fcf8a", yellow: "#e5c06a", blue: "#6ea2ef", magenta: "#c493e8", cyan: "#69c6da", white: "#b9bbc6",
+    brightBlack: "#6b6e7b", brightRed: "#ff8a8d", brightGreen: "#9be3a5", brightYellow: "#f1d389", brightBlue: "#8db8f6", brightMagenta: "#d6adf1", brightCyan: "#8ddbea", brightWhite: "#eceef3",
+  },
+};
+const termTheme = () => termThemes[theme.dark() ? "dark" : "light"];
+const fontSize = () => Number(localStorage.getItem("trs.fontSize") || 13);
+const monoFont = () => getComputedStyle(document.documentElement).getPropertyValue("--mono");
+
+// ---------- modal sheets ----------
 
 function modal({ title, body, buttons = [], wide = false, onClose }) {
   const back = h("div", { class: "modal-back" });
-  const box = h("div", { class: "modal" + (wide ? " wide" : "") });
+  const box = h("div", { class: "modal" + (wide ? " wide" : ""), role: "dialog" });
   const close = (value) => {
     back.remove();
     document.removeEventListener("keydown", onKey, true);
@@ -120,6 +223,7 @@ function modal({ title, body, buttons = [], wide = false, onClose }) {
   }
   box.append(h("header", {}, title), h("div", { class: "body" }, body), footer);
   back.append(box);
+  back.addEventListener("mousedown", (e) => { if (e.target === back) close(undefined); });
   const onKey = (e) => {
     if (e.key === "Escape") { e.stopPropagation(); close(undefined); }
     if (e.key === "Enter" && !e.shiftKey && e.target.tagName !== "TEXTAREA") {
@@ -163,7 +267,7 @@ function pick({ title, items, placeholder = "Type to filter…" }) {
     let chosen = null;
     const render = () => {
       fill(list);
-      if (!shown.length) list.append(h("div", { class: "empty", style: "padding:12px" }, "Nothing here."));
+      if (!shown.length) list.append(h("div", { class: "empty" }, "Nothing here."));
       shown.forEach((it, i) => {
         list.append(h("div", {
           class: "picker-item" + (i === sel ? " sel" : ""),
@@ -202,7 +306,7 @@ listen("prompt", (ev) => {
   if (kind === "hostkey") {
     modal({
       title: "Unknown host",
-      body: h("pre", { class: "fingerprint" }, message),
+      body: h("div", {}, h("div", { class: "sub" }, "Check this fingerprint with the server's administrator before trusting it."), h("pre", { class: "fingerprint" }, message)),
       buttons: [
         { label: "Cancel", action: () => answer(null) },
         { label: "Trust and connect", class: "primary", action: () => answer("yes") },
@@ -229,194 +333,504 @@ listen("notice", (ev) => toast(ev.payload));
 
 const state = {
   conns: [],
-  selected: null,
-  tabs: [],
-  active: null,
-  nextTab: 1,
+  selected: localStorage.getItem("trs.selected"),
+  section: "connections",
+  connected: new Set(),
+  metrics: new Map(), // name → latest metrics
+  specs: JSON.parse(localStorage.getItem("trs.specs") || "{}"), // name → server specs
 };
-const connected = new Set();
+const conn = (name) => state.conns.find((c) => c.name === name);
+const specsFetched = new Set();
 
-function conn(name) { return state.conns.find((c) => c.name === name); }
+function saveSpecs(name, s) {
+  state.specs[name] = { ...s, fetched: Date.now() };
+  localStorage.setItem("trs.specs", JSON.stringify(state.specs));
+}
+function osShort(name) {
+  const s = state.specs[name];
+  if (!s || !s.os_name) return "";
+  return s.os_name.replace(/ GNU\/Linux| Linux| LTS/g, "").split(" ")[0];
+}
+function osBadge(name, big = false) {
+  const s = state.specs[name] || {};
+  const letter = (s.os_id || name || "?")[0].toUpperCase();
+  return h("div", { class: `os ${s.os_id || ""}${big ? " big" : ""}`, title: s.os_name || "" }, letter,
+    h("span", { class: "dot" + (state.connected.has(name) ? " on" : "") }));
+}
+
+async function markConnected(name) {
+  const was = state.connected.has(name);
+  state.connected.add(name);
+  if (!was) renderList();
+  // Read the server's specs once per app session (they rarely change).
+  if (!specsFetched.has(name)) {
+    specsFetched.add(name);
+    try {
+      const specs = await call("server_specs", { name });
+      saveSpecs(name, specs);
+      renderList();
+      if (state.section === "connections" && state.selected === name) detail.renderSpecs();
+    } catch (_) { /* specs are a nicety */ }
+  }
+}
+
+async function syncConnected() {
+  try {
+    const names = await call("connected");
+    const next = new Set(names);
+    const changed = next.size !== state.connected.size || names.some((n) => !state.connected.has(n));
+    state.connected = next;
+    if (changed) { renderList(); if (state.section === "connections") detail.render(); }
+  } catch (_) {}
+}
 
 async function loadConnections() {
   try {
     state.conns = await call("list_connections");
   } catch (e) { toast(e.message, "bad"); }
-  if (!state.selected && state.conns.length) state.selected = state.conns[0].name;
-  if (state.selected && !conn(state.selected)) state.selected = state.conns[0] ? state.conns[0].name : null;
-  renderSidebar();
-  refreshHome();
+  if (!state.selected || !conn(state.selected)) state.selected = state.conns[0] ? state.conns[0].name : null;
+  renderList();
+  sections[state.section].show();
 }
 
-function renderSidebar() {
+function select(name) {
+  if (state.selected === name) return;
+  state.selected = name;
+  localStorage.setItem("trs.selected", name);
+  renderList();
+  sections[state.section].show();
+}
+
+// ---------- connection list (column 2) ----------
+
+function connCard(c) {
+  const m = state.metrics.get(c.name);
+  const s = state.specs[c.name];
+  const os = osShort(c.name);
+  const line = [c.group, ...(c.tags || [])].filter(Boolean).join(" · ") || c.destination;
+  let third = null;
+  if (m && state.connected.has(c.name)) {
+    third = h("div", { class: "stats" }, h("span", {}, "CPU", h("b", {}, m.cpu_percent.toFixed(0) + "%")), h("span", {}, "Memory", h("b", {}, m.mem_percent.toFixed(0) + "%")));
+  } else if (s && s.os_name) {
+    third = h("div", { class: "line" }, [s.os_name, s.cpus ? `${s.cpus} cores` : null, s.disk_percent ? `Disk ${s.disk_percent.toFixed(0)}%` : null].filter(Boolean).join(" · "));
+  } else if (line !== c.destination) {
+    third = h("div", { class: "line mono", style: "font-size:11.5px" }, c.destination);
+  }
+  return h("div", {
+    class: "conn" + (c.name === state.selected ? " selected" : ""),
+    title: `${c.destination} — double-click for a terminal`,
+    onclick: () => select(c.name),
+    ondblclick: () => openTerminal(c.name),
+  },
+  osBadge(c.name),
+  h("div", { class: "meta" },
+    h("div", { class: "title" }, h("span", { class: "t" }, c.name + (os ? ` · ${os}` : "")), c.favorite ? icon("star", "star") : null),
+    h("div", { class: "line" }, line),
+    third),
+  state.connected.has(c.name) ? h("span", { class: "ago" }, "Live") : null);
+}
+
+function renderList() {
   const q = $("#search").value.toLowerCase();
   const list = $("#conn-list");
-  fill(list);
   const shown = state.conns.filter((c) =>
-    !q || [c.name, c.destination, c.group || "", (c.tags || []).join(" "), c.notes || ""].join(" ").toLowerCase().includes(q));
+    !q || [c.name, c.destination, c.group || "", (c.tags || []).join(" "), c.notes || "", osShort(c.name)].join(" ").toLowerCase().includes(q));
   if (!state.conns.length) {
-    list.append(h("div", { class: "empty", style: "padding:10px" }, "No connections yet."));
+    fill(list, h("div", { class: "empty-state" }, icon("server"), h("h2", {}, "No connections yet"),
+      h("div", {}, "Add a server or import the hosts from ~/.ssh/config."),
+      h("div", { class: "row", style: "justify-content:center" },
+        h("button", { class: "primary", onclick: () => editConnection(null) }, "New connection"),
+        h("button", { onclick: importSsh }, "Import"))));
     return;
   }
-  const groups = new Map();
-  for (const c of shown) {
-    const g = c.favorite ? "★ Favorites" : c.group || "Ungrouped";
-    if (!groups.has(g)) groups.set(g, []);
-    groups.get(g).push(c);
+  const favs = shown.filter((c) => c.favorite);
+  const rest = shown.filter((c) => !c.favorite);
+  const group = (title, ic, items) => items.length ? [
+    h("div", { class: "group-title" }, icon(ic, ic === "star" ? "star" : ""), title, h("span", { class: "count" }, String(items.length))),
+    h("div", { class: "cards-group" }, items.map(connCard)),
+  ] : [];
+  fill(list,
+    group("Favorites", "star", favs),
+    group(favs.length ? "All Connections" : "Connections", "list", rest),
+    !shown.length ? h("div", { class: "empty" }, "No match.") : null);
+  updateNavCounts();
+}
+
+// ---------- sections (column 1) ----------
+
+const NAV = {
+  main: [
+    ["connections", "Connections", "server"],
+    ["terminal", "Terminal", "terminal"],
+    ["files", "Files", "folder"],
+    ["containers", "Containers", "box"],
+  ],
+  more: [
+    ["logs", "Logs", "scroll"],
+    ["network", "Network Monitor", "activity"],
+    ["security", "Security", "shield"],
+    ["keys", "Keys", "key"],
+    ["snippets", "Snippets", "code"],
+    ["agents", "AI Agents", "bot"],
+    ["sync", "Sync", "cloud"],
+    ["settings", "Settings", "gear"],
+  ],
+};
+// Sections that work on the selected connection show the connection list.
+const WITH_LIST = new Set(["connections", "files", "containers", "network", "security"]);
+
+function buildNav() {
+  for (const [where, items] of [["#nav-main", NAV.main], ["#nav-more", NAV.more]]) {
+    fill($(where), items.map(([key, label, ic]) => h("button", {
+      class: "nav-item", "data-section": key, title: label, onclick: () => go(key),
+    }, icon(ic), h("span", { class: "label" }, label), h("span", { class: "count" }))));
   }
-  const order = [...groups.keys()].sort((a, b) =>
-    (a === "★ Favorites" ? -1 : b === "★ Favorites" ? 1 : a === "Ungrouped" ? 1 : b === "Ungrouped" ? -1 : a.localeCompare(b)));
-  for (const g of order) {
-    if (groups.size > 1 || g !== "Ungrouped") list.append(h("div", { class: "group-title" }, g));
-    for (const c of groups.get(g)) {
-      list.append(h("div", {
-        class: "conn" + (c.name === state.selected ? " selected" : ""),
-        title: "Double-click to open a terminal",
-        onclick: () => { state.selected = c.name; renderSidebar(); activate("home"); refreshHome(); },
-        ondblclick: () => openTerminal(c.name),
-      },
-      h("span", { class: "dot" + (connected.has(c.name) ? " on" : "") }),
-      h("div", { class: "meta" }, h("div", { class: "name" }, c.name), h("div", { class: "dest" }, c.destination)),
-      c.favorite ? h("span", { class: "star" }, "★") : null));
+  const tog = $("#nav-more-toggle");
+  tog.setAttribute("aria-expanded", localStorage.getItem("trs.more") === "0" ? "false" : "true");
+  tog.addEventListener("click", () => {
+    const open = tog.getAttribute("aria-expanded") !== "true";
+    tog.setAttribute("aria-expanded", String(open));
+    localStorage.setItem("trs.more", open ? "1" : "0");
+  });
+}
+function updateNavCounts() {
+  const n = terms().filter((t) => !t.ended).length;
+  const el = $('.nav-item[data-section="terminal"] .count');
+  if (el) el.textContent = n ? String(n) : "";
+}
+
+const views = {};
+function view(key) {
+  if (!views[key]) {
+    views[key] = h("div", { class: "view", "data-view": key });
+    $("#views").append(views[key]);
+  }
+  return views[key];
+}
+function head(title, actions = []) {
+  fill($("#main-title"), title);
+  fill($("#main-actions"), actions);
+}
+
+function go(key) {
+  const prev = state.section;
+  if (prev !== key && sections[prev].hide) sections[prev].hide();
+  state.section = key;
+  for (const b of document.querySelectorAll(".nav-item")) b.classList.toggle("on", b.dataset.section === key);
+  $("#app").classList.toggle("no-list", !WITH_LIST.has(key));
+  for (const [k, v] of Object.entries(views)) v.classList.toggle("active", k === key);
+  view(key).classList.add("active");
+  status("");
+  sections[key].show();
+}
+
+/** Shown in place of a connection page when nothing is selected. */
+function needConnection(v, what) {
+  head("");
+  fill(v, h("div", { class: "empty-state" }, icon("server"), h("h2", {}, "No connection selected"), h("div", {}, `Choose a server on the left to see its ${what}.`)));
+}
+
+// ---------- connection detail ----------
+
+const detail = {
+  timer: null,
+  quotaTimer: null,
+  busy: false,
+  hist: { cpu: [], rx: [], tx: [] },
+  name: null,
+  quota: null,
+  els: {},
+
+  show() {
+    const v = view("connections");
+    const c = conn(state.selected);
+    if (!c) { this.stop(); return needConnection(v, "details"); }
+    if (this.name !== c.name) { this.stop(); this.hist = { cpu: [], rx: [], tx: [] }; this.quota = null; this.name = c.name; }
+    this.render();
+  },
+  hide() { this.stop(); },
+  stop() {
+    clearInterval(this.timer); this.timer = null;
+    clearInterval(this.quotaTimer); this.quotaTimer = null;
+  },
+  start() {
+    if (!this.timer) { this.tick(); this.timer = setInterval(() => this.tick(), 2000); }
+    if (!this.quotaTimer && (conn(this.name) || {}).quota) { this.loadQuota(); this.quotaTimer = setInterval(() => this.loadQuota(), 60000); }
+  },
+
+  render() {
+    const c = conn(this.name);
+    if (!c) return;
+    const v = view("connections");
+    const live = state.connected.has(c.name);
+    head(h("span", { class: "faint", style: "font-weight:500" }, c.group ? `${c.group} / ${c.name}` : c.name), [
+      h("button", { class: "ghost", title: "Edit", onclick: () => editConnection(c) }, icon("edit"), "Edit"),
+    ]);
+    const tile = (label, ic, fn, main) => h("button", { class: "tile" + (main ? " main" : ""), onclick: fn }, icon(ic, "xl"), label);
+    const os = osShort(c.name);
+    const heroCard = h("div", { class: "card hero-card" },
+      h("div", { class: "hero-top" },
+        h("div", { class: "name" }, h("span", {}, c.name), os ? h("span", { class: "sep" }, "·") : null, os ? h("span", {}, os) : null,
+          h("button", { class: "star-btn" + (c.favorite ? " on" : ""), title: c.favorite ? "Remove from favorites" : "Add to favorites",
+            onclick: () => setFlag(c, "favorite", !c.favorite) }, icon("star", "lg star"))),
+        h("span", { class: "spacer" }),
+        live ? h("span", { class: "pill ok" }, "Connected") : h("span", { class: "pill" }, "Not connected"),
+        live ? h("button", { class: "warn", onclick: () => disconnect(c.name) }, icon("power"), "Disconnect")
+             : h("button", { class: "primary", onclick: () => connectOnly(c.name) }, icon("power"), "Connect")),
+      h("div", { class: "hero-sub" },
+        h("span", { class: "dest selectable" }, c.destination),
+        c.identity_file ? h("span", { class: "key", title: "Key login: " + c.identity_file }, icon("key")) : null,
+        c.proxy_jump ? h("span", { class: "chip", title: "Jump host" }, icon("link"), c.proxy_jump) : null,
+        c.group ? h("span", { class: "chip" }, c.group) : null,
+        ...(c.tags || []).map((t) => h("span", { class: "chip" }, t))),
+      h("div", { class: "tiles" },
+        tile("Terminal", "terminal", () => openTerminal(c.name), true),
+        tile("Files", "folder", () => go("files")),
+        tile("Containers", "box", () => go("containers")),
+        tile("Logs", "scroll", () => go("logs"))));
+
+    this.els.monitor = h("div", { class: "card" });
+    this.els.specs = h("div", { class: "card" });
+    this.els.tasks = h("div", { class: "card" });
+    const settings = h("div", { class: "card" },
+      h("div", { class: "card-head" }, icon("gear"), h("h2", {}, "Settings")),
+      h("div", { class: "grid2" },
+        this.flagRow(c, "Favorite", "favorite", "Show at the top of the list"),
+        this.flagRow(c, "AI agents may use this server", "agent_allowed", "Approved agents can run commands here through the Agent Bridge"),
+        this.flagRow(c, "Scheduled network checks", "netcheck", "Checked by `termirustin net watch`"),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Traffic quota"), h("span", { class: "v" }, c.quota ? `${c.quota.limit_gb} GB / month, resets day ${c.quota.reset_day}` : "—")),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Private key"), h("span", { class: "v mono", title: c.identity_file || "" }, c.identity_file ? baseName(c.identity_file) : "agent / default keys / password")),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Notes"), h("span", { class: "v" }, c.notes || "—"))),
+      h("div", { class: "row", style: "margin-top:14px" },
+        h("button", { onclick: () => editConnection(c) }, icon("edit"), "Edit"),
+        h("button", { onclick: () => installKey(c), title: "Generate a key if needed, install it on the server and use it from now on" }, icon("key"), "Use key login"),
+        h("span", { class: "spacer" }),
+        h("button", { class: "danger", onclick: () => deleteConnection(c) }, icon("trash"), "Delete")));
+
+    fill(v, h("div", { class: "page narrow" }, heroCard, this.els.monitor, this.els.specs, this.els.tasks, settings));
+    this.renderMonitor();
+    this.renderSpecs();
+    this.renderTasks();
+    if (live) this.start(); else this.stop();
+  },
+
+  flagRow(c, label, key, hint) {
+    return h("div", { class: "kv-row", title: hint },
+      h("span", { class: "k" }, label),
+      h("label", { class: "switch", style: "margin-left:auto" }, h("input", { type: "checkbox", checked: c[key], onchange: (e) => setFlag(c, key, e.target.checked) })));
+  },
+
+  renderMonitor() {
+    const el = this.els.monitor;
+    if (!el) return;
+    const name = this.name;
+    const m = state.metrics.get(name);
+    const live = state.connected.has(name);
+    const headRow = (extra) => h("div", { class: "card-head" }, icon("activity"), h("h2", {}, "Real-time Monitor"), h("span", { class: "spacer" }), extra);
+    if (!live || !m) {
+      fill(el, headRow(live ? h("span", { class: "pill info" }, "Loading") : null),
+        h("div", { class: "empty" }, live ? "Reading the first sample…" : "Connect to see live CPU, memory, load and network.",
+          live ? null : h("div", { style: "margin-top:10px" }, h("button", { class: "primary", onclick: () => connectOnly(name) }, "Connect"))));
+      return;
     }
-  }
+    const worst = Math.max(m.cpu_percent, m.mem_percent, m.disk_percent);
+    const health = worst >= 90 ? h("span", { class: "pill bad" }, "Under pressure") : worst >= 75 ? h("span", { class: "pill warn" }, "Busy") : h("span", { class: "pill ok" }, "Healthy");
+    const loadPct = Math.min(100, (m.load[0] / Math.max(1, m.cpus)) * 100);
+    const legendRow = (sw, k, v) => h("div", { class: "r" }, h("span", {}, sw ? h("i", { class: "sw", style: `background:${sw}` }) : null, k), h("b", {}, v));
+    const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const blue = cssVar("--primary"), teal = cssVar("--teal"), purple = cssVar("--purple"), orange = cssVar("--orange");
+    const col = (p, base) => (p >= 90 ? cssVar("--red") : p >= 75 ? orange : base);
+    fill(el,
+      headRow(h("div", { class: "row nowrap" }, health, h("span", { class: "pill ok plain", title: "Sampled every 2 seconds" }, "● LIVE 2s"))),
+      h("div", { class: "rings" },
+        h("div", { class: "ring" }, ringSvg(m.cpu_percent, col(m.cpu_percent, blue), m.cpu_percent.toFixed(0), "%"),
+          h("div", { class: "legend" }, h("div", { class: "t" }, "CPU"), legendRow(blue, "cores", String(m.cpus)), legendRow(null, "uptime", duration(m.uptime_secs)))),
+        h("div", { class: "ring" }, ringSvg(m.mem_percent, col(m.mem_percent, teal), m.mem_percent.toFixed(0), "%"),
+          h("div", { class: "legend" }, h("div", { class: "t" }, "Memory"), legendRow(teal, "used", bytes(m.mem_used_kb * 1024)), legendRow(null, "of", bytes(m.mem_total_kb * 1024)), legendRow(null, "swap", m.swap_percent.toFixed(0) + "%"))),
+        h("div", { class: "ring" }, ringSvg(loadPct, col(loadPct, purple), m.load[0].toFixed(2), ""),
+          h("div", { class: "legend" }, h("div", { class: "t" }, "Load"), h("div", { class: "r" }, `of ${m.cpus} cores`), legendRow(null, "5m", m.load[1].toFixed(2)), legendRow(null, "15m", m.load[2].toFixed(2))))),
+      h("div", { class: "charts" },
+        h("div", {},
+          h("div", { class: "chart-head" }, h("b", {}, "CPU"), h("span", { class: "r" }, m.cpu_percent.toFixed(1) + "%")),
+          h("div", { class: "chart", html: areaChart([this.hist.cpu], 100, [blue]) + '<span class="lbl" style="top:6px">100%</span><span class="lbl" style="bottom:4px">0%</span>' })),
+        h("div", {},
+          h("div", { class: "chart-head" }, h("b", {}, "Network"), h("span", { class: "r" }, `↓ ${bytes(m.rx_bytes_per_sec)}/s  ↑ ${bytes(m.tx_bytes_per_sec)}/s`)),
+          h("div", { class: "chart", html: mirrorChart(this.hist.rx, this.hist.tx, blue, purple) + `<span class="lbl" style="top:6px">↓ ${bytes(Math.max(1, ...this.hist.rx))}/s</span><span class="lbl" style="bottom:4px">↑ ${bytes(Math.max(1, ...this.hist.tx))}/s</span>` }))),
+      h("div", { class: "kv-row", style: "margin-top:12px" }, h("span", { class: "k" }, "Disk /"),
+        h("div", { class: "inline-bar", style: "flex:1; margin-left:20px" }, h("div", { class: barCls(m.disk_percent) }, h("i", { style: `width:${m.disk_percent}%` })),
+          h("span", { class: "mono" }, `${bytes(m.disk_used_kb * 1024)} / ${bytes(m.disk_total_kb * 1024)}`), h("b", { class: "mono" }, m.disk_percent.toFixed(0) + "%"))),
+      this.quota ? h("div", { class: "kv-row" }, h("span", { class: "k" }, "Traffic this period"),
+        h("div", { class: "inline-bar", style: "flex:1; margin-left:20px" }, h("div", { class: barCls(this.quota.percent) }, h("i", { style: `width:${Math.min(100, this.quota.percent)}%` })),
+          h("span", { class: "mono" }, `${(this.quota.used_bytes / 1e9).toFixed(1)} / ${(this.quota.limit_bytes / 1e9).toFixed(0)} GB`), h("b", { class: "mono" }, this.quota.percent.toFixed(0) + "%"))) : null,
+      m.in_container ? h("div", { class: "hint", style: "margin-top:8px" }, "Figures are for the container this shell runs in (cgroup limits).") : null);
+  },
+
+  renderSpecs() {
+    const el = this.els.specs;
+    if (!el) return;
+    const name = this.name;
+    const s = state.specs[name];
+    const m = state.metrics.get(name);
+    const kv = (k, v, small) => h("div", { class: "kv-row" }, h("span", { class: "k" }, k), h("span", { class: "v" }, v || "—", small ? h("small", {}, small) : null));
+    fill(el,
+      h("div", { class: "card-head" }, icon("cpu"), h("h2", {}, "Server Specs"), h("span", { class: "spacer" }),
+        s ? h("span", { class: "faint" }, "Updated " + ago(s.fetched)) : null,
+        h("button", { class: "ghost icon", title: "Refresh", onclick: async () => {
+          try { saveSpecs(name, await call("server_specs", { name })); markConnected(name); this.renderSpecs(); renderList(); }
+          catch (e) { toast(e.message, "bad"); }
+        } }, icon("refresh"))),
+      !s ? h("div", { class: "empty" }, "Shown after the first connection.") :
+        h("div", { class: "grid2" },
+          kv("System", s.os_name, s.arch),
+          kv("Uptime", m ? duration(m.uptime_secs) : null),
+          kv("Hostname", s.hostname),
+          kv("CPU", s.cpu_model ? s.cpu_model.replace(/\(R\)|\(TM\)|CPU /g, "").replace(/\s+/g, " ") : s.arch, s.cpus ? `${s.cpus} cores` : ""),
+          kv("Memory", s.mem_total_kb ? bytes(s.mem_total_kb * 1024) : null),
+          kv("Virtualization", s.virtualization && s.virtualization !== "none" ? s.virtualization : "none / bare metal"),
+          kv("Kernel", s.kernel),
+          kv("Disk /", m ? `${bytes(m.disk_used_kb * 1024)} of ${bytes(m.disk_total_kb * 1024)}` : null)));
+  },
+
+  async renderTasks() {
+    const el = this.els.tasks;
+    if (!el) return;
+    const name = this.name;
+    let history = [];
+    try { history = await call("net_history", { name }); } catch (_) {}
+    if (name !== this.name || el !== this.els.tasks) return;
+    const last = history[history.length - 1];
+    const c = conn(name);
+    const bad = last && ((last.errors && last.errors.length) || (last.remote_ping && last.remote_ping.loss_percent > 5) || (last.local_ping && last.local_ping.loss_percent > 5));
+    fill(el,
+      h("div", { class: "card-head" }, icon("activity"), h("h2", {}, "Monitoring Tasks"), h("span", { class: "spacer" }),
+        h("button", { class: "link", onclick: () => go("network") }, "Open Network Monitor")),
+      h("div", { class: "task" },
+        h("div", { class: "ic" + (bad ? " bad" : "") }, icon("wave")),
+        h("div", { style: "flex:1; min-width:0" },
+          h("div", { class: "t" }, "Network path"),
+          h("div", { class: "d" }, last
+            ? `Tested ${ago(last.time)} · Latency ${fmtN(last.ssh_rtt_ms, "ms")} · Down ${fmtN(last.down_mbps, "Mbit/s", 0)} · Up ${fmtN(last.up_mbps, "Mbit/s", 0)}`
+            : "Not tested yet.")),
+        last ? (bad ? h("span", { class: "pill warn" }, "Issues") : h("span", { class: "pill ok" }, "Healthy")) : null),
+      h("div", { class: "task" },
+        h("div", { class: "ic" }, icon("clock")),
+        h("div", { style: "flex:1" }, h("div", { class: "t" }, "Scheduled checks"),
+          h("div", { class: "d" }, c && c.netcheck ? "On: `termirustin net watch` checks this server on its schedule." : "Off for this server.")),
+        h("span", { class: "pill" + (c && c.netcheck ? " ok" : "") }, c && c.netcheck ? "On" : "Off")));
+  },
+
+  async tick() {
+    if (this.busy) return;
+    this.busy = true;
+    const name = this.name;
+    try {
+      const { metrics: m } = await call("monitor_sample", { name });
+      if (name === this.name) {
+        for (const [k, v] of [["cpu", m.cpu_percent], ["rx", m.rx_bytes_per_sec], ["tx", m.tx_bytes_per_sec]]) {
+          this.hist[k].push(v); if (this.hist[k].length > 90) this.hist[k].shift();
+        }
+        state.metrics.set(name, m);
+        if (state.specs[name]) { state.specs[name].disk_percent = m.disk_percent; }
+        markConnected(name);
+        this.renderMonitor();
+        if (this.hist.cpu.length === 1 || this.hist.cpu.length % 15 === 0) this.renderSpecs();
+        renderList();
+      }
+    } catch (e) {
+      this.stop();
+      state.connected.delete(name);
+      toast(`${name}: ${e.message}`, "bad");
+      this.render();
+      renderList();
+    }
+    this.busy = false;
+  },
+  async loadQuota() {
+    try { this.quota = await call("quota_status", { name: this.name }); } catch (_) { this.quota = null; }
+  },
+};
+
+function ringSvg(pct, color, center, unit) {
+  const r = 31, c = 2 * Math.PI * r, p = Math.max(0, Math.min(100, pct || 0));
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 74 74");
+  s.innerHTML = `<circle class="track" cx="37" cy="37" r="${r}" fill="none" stroke-width="7"/>
+    <circle cx="37" cy="37" r="${r}" fill="none" stroke="${color}" stroke-width="7" stroke-linecap="round"
+      stroke-dasharray="${(c * p) / 100} ${c}" transform="rotate(-90 37 37)"/>
+    <text x="37" y="42" text-anchor="middle"><tspan class="val">${center}</tspan>${unit ? `<tspan class="unit" dx="1">${unit}</tspan>` : ""}</text>`;
+  return s;
 }
-
-// ---------- tabs ----------
-
-function addTab({ kind, title, conn: connName, el, onShow, onHide, dispose, agent }) {
-  const tab = { id: "t" + state.nextTab++, kind, title, conn: connName, el, onShow, onHide, dispose, agent, ended: false, recording: false };
-  el.classList.add("view");
-  $("#views").append(el);
-  state.tabs.push(tab);
-  renderTabs();
-  activate(tab.id);
-  return tab;
+function pathFor(values, max, w, hgt, top, invert = false) {
+  if (!values.length) return { line: "", area: "" };
+  const n = Math.max(values.length, 2);
+  const pts = values.map((v, i) => {
+    const x = (i / (n - 1)) * w;
+    const k = Math.min(1, v / max);
+    const y = invert ? top + k * hgt : top + hgt - k * hgt;
+    return [x, y];
+  });
+  const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join("");
+  const base = invert ? top : top + hgt;
+  const area = `${line}L${pts[pts.length - 1][0].toFixed(1)},${base}L0,${base}Z`;
+  return { line, area };
 }
-
-function findTab(id) { return state.tabs.find((t) => t.id === id); }
-
-function activate(id) {
-  const prev = findTab(state.active);
-  if (prev && prev.id !== id && prev.onHide) prev.onHide();
-  state.active = id;
-  for (const t of state.tabs) t.el.classList.toggle("active", t.id === id);
-  renderTabs();
-  const t = findTab(id);
-  if (t && t.onShow) t.onShow();
-  $("#status-right").textContent = t && t.conn ? (conn(t.conn) || {}).destination || "" : "";
+function areaChart(series, max, colors) {
+  const w = 400, hgt = 100;
+  let out = `<svg viewBox="0 0 ${w} ${hgt}" preserveAspectRatio="none">`;
+  out += `<line x1="0" x2="${w}" y1="${hgt * 0.25}" y2="${hgt * 0.25}" stroke="currentColor" stroke-opacity=".12" stroke-dasharray="3 4"/>`;
+  out += `<line x1="0" x2="${w}" y1="${hgt * 0.5}" y2="${hgt * 0.5}" stroke="currentColor" stroke-opacity=".08" stroke-dasharray="3 4"/>`;
+  series.forEach((vals, i) => {
+    const { line, area } = pathFor(vals, max, w, hgt - 8, 8);
+    out += `<path d="${area}" fill="${colors[i]}" fill-opacity=".16"/><path d="${line}" fill="none" stroke="${colors[i]}" stroke-width="1.8" vector-effect="non-scaling-stroke"/>`;
+  });
+  return out + "</svg>";
 }
-
-function closeTab(id) {
-  const i = state.tabs.findIndex((t) => t.id === id);
-  if (i < 0 || state.tabs[i].kind === "home") return;
-  const t = state.tabs[i];
-  if (t.dispose) t.dispose();
-  t.el.remove();
-  state.tabs.splice(i, 1);
-  if (state.active === id) activate(state.tabs[Math.max(0, i - 1)].id);
-  renderTabs();
+function mirrorChart(down, up, c1, c2) {
+  const w = 400, hgt = 100, mid = 50;
+  const max = Math.max(1, ...down, ...up);
+  const a = pathFor(down, max, w, mid - 6, 6);
+  const b = pathFor(up, max, w, mid - 6, mid, true);
+  return `<svg viewBox="0 0 ${w} ${hgt}" preserveAspectRatio="none">
+    <line x1="0" x2="${w}" y1="${mid}" y2="${mid}" stroke="currentColor" stroke-opacity=".15"/>
+    <path d="${a.area}" fill="${c1}" fill-opacity=".16"/><path d="${a.line}" fill="none" stroke="${c1}" stroke-width="1.8" vector-effect="non-scaling-stroke"/>
+    <path d="${b.area}" fill="${c2}" fill-opacity=".14"/><path d="${b.line}" fill="none" stroke="${c2}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>`;
 }
+function barCls(p) { return p >= 90 ? "bar bad" : p >= 75 ? "bar warn" : "bar"; }
+const fmtN = (v, unit, d = 1) => (v === null || v === undefined ? "—" : `${v.toFixed(d)} ${unit}`);
 
-function renderTabs() {
-  const bar = $("#tabbar");
-  fill(bar);
-  for (const t of state.tabs) {
-    bar.append(h("div", {
-      class: "tab" + (t.id === state.active ? " active" : "") + (t.ended ? " ended" : ""),
-      role: "tab",
-      title: t.conn ? `${t.title} — ${(conn(t.conn) || {}).destination || ""}` : t.title,
-      onclick: () => activate(t.id),
-      onauxclick: (e) => { if (e.button === 1) closeTab(t.id); },
-    },
-    t.recording ? h("span", { class: "rec", title: "Recording" }, "●") : null,
-    h("span", { class: "label" }, t.title),
-    t.agent ? h("span", { class: "agent" }, `[${t.agent}]`) : null,
-    t.kind === "home" ? null : h("span", { class: "x", title: "Close", onclick: (e) => { e.stopPropagation(); closeTab(t.id); } }, "×")));
-  }
+async function connectOnly(name) {
+  status(`Connecting to ${name}…`);
+  try {
+    await call("monitor_sample", { name });
+    await markConnected(name);
+    status("");
+    if (state.section === "connections" && state.selected === name) detail.render();
+  } catch (e) { status(""); toast(e.message, "bad"); }
 }
-
-function activeTerminal() {
-  const t = findTab(state.active);
-  if (t && t.kind === "term" && !t.ended) return t;
-  return null;
+async function disconnect(name) {
+  const open = terms().filter((t) => t.conn === name && !t.ended).length;
+  if (open && !(await dialog.ask(`Disconnect ${name}? ${open} open terminal${open > 1 ? "s" : ""} will end.`, { title: "Disconnect", kind: "warning" }))) return;
+  try { await call("disconnect", { name }); } catch (e) { toast(e.message, "bad"); }
+  state.connected.delete(name);
+  state.metrics.delete(name);
+  renderList();
+  if (state.section === "connections") detail.render();
 }
-
-// ---------- home ----------
-
-const home = { el: h("div", { class: "page" }) };
-
-function refreshHome() {
-  const el = home.el;
-  fill(el);
-  const c = conn(state.selected);
-  if (!c) {
-    el.append(h("div", { class: "welcome" },
-      h("h2", {}, "Welcome to TermiRustin"),
-      h("p", { class: "sub" }, "An SSH workspace: terminals in tabs, files, live monitoring, Docker, security audit, network checks, AI help and a bridge for AI agents."),
-      h("ul", {},
-        h("li", {}, "Add a server with ", h("b", {}, "+ New connection"), ", or import the hosts from ~/.ssh/config."),
-        h("li", {}, "Double-click a connection to open a terminal tab."),
-        h("li", {}, "Connections, keys and settings are shared with the termirustin command-line tool.")),
-      h("div", { class: "row" },
-        h("button", { class: "primary", onclick: () => editConnection(null) }, "+ New connection"),
-        h("button", { onclick: importSsh }, "Import ~/.ssh/config"))));
-    return;
-  }
-  const action = (title, desc, fn) => h("button", { class: "action", onclick: fn }, h("b", {}, title), h("span", {}, desc));
-  const flag = (label, key, value, hint) => h("label", { class: "switch", title: hint || "" },
-    h("input", { type: "checkbox", checked: value, onchange: async (e) => {
-      try { await call("set_flag", { name: c.name, flag: key, value: e.target.checked }); await loadConnections(); }
-      catch (err) { toast(err.message, "bad"); e.target.checked = !e.target.checked; }
-    } }), label);
-  el.append(
-    h("div", { class: "hero" },
-      h("div", { style: "flex:1" },
-        h("div", { class: "title" }, c.name, c.favorite ? h("span", { class: "star", style: "color:var(--warn)" }, " ★") : null),
-        h("div", { class: "sub mono" }, c.destination)),
-      h("div", { class: "row" },
-        h("button", { onclick: () => editConnection(c) }, "Edit"),
-        h("button", { onclick: () => installKey(c) , title: "Generate a key if needed, install it on the server and use it from now on" }, "Use key login"),
-        connected.has(c.name) ? h("button", { onclick: async () => { await call("disconnect", { name: c.name }); connected.delete(c.name); renderSidebar(); refreshHome(); } }, "Disconnect") : null,
-        h("button", { class: "danger", onclick: () => deleteConnection(c) }, "Delete"))),
-    h("div", { class: "actions" },
-      action("Terminal", "Open a shell in a new tab", () => openTerminal(c.name)),
-      action("Files", "Two-pane SFTP browser", () => openFiles(c.name)),
-      action("Monitor", "Live CPU, memory, disk, network", () => openMonitor(c.name)),
-      action("Docker", "Containers and Compose projects", () => openDocker(c.name)),
-      action("Security audit", "Brute force and suspicious logins", () => openSecurity(c.name)),
-      action("Network check", "Latency, throughput, packet loss", () => openNet(c.name))),
-    h("h3", {}, "Details"),
-    h("dl", { class: "kv" },
-      h("dt", {}, "Host"), h("dd", {}, c.host),
-      h("dt", {}, "Port"), h("dd", {}, String(c.port)),
-      h("dt", {}, "User"), h("dd", {}, c.user),
-      h("dt", {}, "Key"), h("dd", { class: "mono" }, c.identity_file || "ssh-agent / default keys / password"),
-      h("dt", {}, "Jump host"), h("dd", {}, c.proxy_jump || "—"),
-      h("dt", {}, "Group"), h("dd", {}, c.group || "—"),
-      h("dt", {}, "Tags"), h("dd", {}, (c.tags || []).join(", ") || "—"),
-      h("dt", {}, "Traffic quota"), h("dd", {}, c.quota ? `${c.quota.limit_gb} GB per month, resets on day ${c.quota.reset_day}` : "—"),
-      h("dt", {}, "Notes"), h("dd", {}, c.notes || "—")),
-    h("h3", {}, "Settings"),
-    h("div", { class: "row", style: "gap:22px" },
-      flag("Favorite", "favorite", c.favorite),
-      flag("AI agents may use this server", "agent_allowed", c.agent_allowed, "Lets approved agents use this connection through the Agent Bridge"),
-      flag("Scheduled network checks", "netcheck", c.netcheck, "Checked by `termirustin net watch`")));
+async function setFlag(c, flag, value) {
+  try { await call("set_flag", { name: c.name, flag, value }); await loadConnections(); }
+  catch (e) { toast(e.message, "bad"); }
 }
-
-async function installKey(c) {
+async function installKey(c, key = null) {
   status(`Installing a key on ${c.name}…`);
-  try { toast(await call("install_key", { name: c.name }), "ok"); connected.add(c.name); await loadConnections(); }
+  try { toast(await call("install_key", { name: c.name, key }), "ok"); await markConnected(c.name); await loadConnections(); }
   catch (e) { toast(e.message, "bad"); }
   status("");
 }
-
 async function deleteConnection(c) {
   if (!(await dialog.ask(`Delete the connection "${c.name}"? Keys and recordings are kept.`, { title: "Delete connection", kind: "warning" }))) return;
   try { await call("delete_connection", { name: c.name }); state.selected = null; await loadConnections(); }
   catch (e) { toast(e.message, "bad"); }
 }
-
 async function importSsh() {
   try {
     const r = await call("import_ssh_config");
@@ -436,7 +850,7 @@ function editConnection(c) {
     tags: f("tags", c && (c.tags || []).join(", "), { placeholder: "web, eu" }),
     notes: f("notes", c && c.notes),
     quota: f("quota", c && c.quota ? c.quota.limit_gb : "", { type: "number", min: "0", placeholder: "GB per month (needs vnstat)" }),
-    reset: f("reset", c && c.quota ? c.quota.reset_day : "1", { type: "number", min: "1", max: "31" }),
+    reset: f("reset", c && c.quota ? c.quota.reset_day : "1", { type: "number", min: "1", max: "31", style: "width:70px" }),
   };
   const browse = h("button", { class: "small", onclick: async () => {
     const p = await dialog.open({ title: "Choose a private key", multiple: false, directory: false });
@@ -449,11 +863,11 @@ function editConnection(c) {
       row("Name", fields.name),
       row("Destination", fields.destination),
       row("Group", fields.group),
-      row("Private key", h("div", { class: "row", style: "flex-wrap:nowrap" }, fields.identity_file, browse)),
+      row("Private key", h("div", { class: "row nowrap" }, fields.identity_file, browse)),
       row("Jump host", fields.proxy_jump),
       row("Tags", fields.tags),
       row("Notes", fields.notes),
-      row("Traffic quota", h("div", { class: "row", style: "flex-wrap:nowrap" }, fields.quota, h("span", { class: "hint" }, "reset day"), fields.reset)),
+      row("Traffic quota", h("div", { class: "row nowrap" }, fields.quota, h("span", { class: "hint" }, "reset day"), fields.reset)),
       h("div", { class: "hint full" }, "Passwords are never saved: you are asked when connecting. Unknown host keys are shown for you to confirm.")),
     buttons: [
       { label: "Cancel" },
@@ -463,9 +877,11 @@ function editConnection(c) {
         await call("save_connection", { form, original: c ? c.name : null });
         const q = parseFloat(fields.quota.value);
         await call("set_quota", { name: form.name.trim(), limitGb: q > 0 ? q : null, resetDay: parseInt(fields.reset.value, 10) || 1 });
+        if (c && c.name !== form.name.trim() && state.specs[c.name]) { saveSpecs(form.name.trim(), state.specs[c.name]); }
         state.selected = form.name.trim();
+        localStorage.setItem("trs.selected", state.selected);
         await loadConnections();
-        activate(state.tabs[0].id);
+        go("connections");
       } },
     ],
   });
@@ -473,70 +889,155 @@ function editConnection(c) {
 
 // ---------- terminal ----------
 
-const termTheme = {
-  background: "#11121a", foreground: "#d7dae6", cursor: "#f7763e", selectionBackground: "#3b4261",
-  black: "#15161e", red: "#f7768e", green: "#9ece6a", yellow: "#e0af68", blue: "#7aa2f7", magenta: "#bb9af7", cyan: "#7dcfff", white: "#a9b1d6",
-  brightBlack: "#414868", brightRed: "#ff899d", brightGreen: "#9fe044", brightYellow: "#faba4a", brightBlue: "#8db0ff", brightMagenta: "#c7a9ff", brightCyan: "#a4daff", brightWhite: "#c0caf5",
+const term = {
+  tabs: [],
+  active: null,
+  next: 1,
+  el: null,
+  bar: null,
+  area: null,
+  ai: null,
 };
+const terms = () => term.tabs;
+const activeTerm = () => term.tabs.find((t) => t.id === term.active) || null;
+
+function buildTerminalView() {
+  const v = view("terminal");
+  term.bar = h("div", { class: "tabbar", role: "tablist" });
+  term.area = h("div", { class: "term-area" });
+  term.empty = h("div", { class: "empty-state" });
+  term.ai = buildAiPanel();
+  term.area.append(term.ai.el);
+  fill(v, term.bar, term.area, term.empty);
+}
+
+const sections = {
+  connections: detail,
+  terminal: {
+    show() {
+      head([icon("terminal", "lg"), "Terminal"], [
+        h("button", { class: "ghost", title: `New terminal for the selected server (${isMac ? "⌘T" : "Ctrl+Shift+T"})`, onclick: () => state.selected && openTerminal(state.selected) }, icon("plus"), "New"),
+        h("button", { class: "ghost" + (term.ai.open ? " active" : ""), title: `AI assistant (${MOD}L)`, onclick: () => toggleAi() }, icon("sparkles"), "AI"),
+      ]);
+      renderTerminalEmpty();
+      const t = activeTerm();
+      if (t && t.onShow) t.onShow();
+    },
+  },
+};
+
+function renderTerminalEmpty() {
+  const has = term.tabs.length > 0;
+  term.bar.style.display = has ? "" : "none";
+  term.area.style.display = has ? "" : "none";
+  term.empty.style.display = has ? "none" : "";
+  if (has) return;
+  fill(term.empty, icon("terminal"), h("h2", {}, "No open terminals"),
+    h("div", {}, "Open a shell on one of your servers. Tabs stay open while you use the other sections."),
+    h("div", { class: "row", style: "justify-content:center; max-width:640px" },
+      state.conns.slice(0, 12).map((c) => h("button", { class: c.name === state.selected ? "primary" : "", onclick: () => openTerminal(c.name) }, icon("terminal"), c.name))));
+}
+
+function renderTabs() {
+  fill(term.bar, term.tabs.map((t) => h("div", {
+    class: "tab" + (t.id === term.active ? " active" : "") + (t.ended ? " ended" : ""),
+    role: "tab",
+    title: `${t.title} — ${(conn(t.conn) || {}).destination || ""}`,
+    onclick: () => activateTab(t.id),
+    onauxclick: (e) => { if (e.button === 1) closeTab(t.id); },
+  },
+  t.recording ? h("span", { class: "rec", title: "Recording" }, "●") : h("span", { class: "dot" }),
+  h("span", { class: "label" }, t.title),
+  t.agent ? h("span", { class: "agent", title: "Commands from this AI agent run here" }, t.agent) : null,
+  h("span", { class: "x", title: "Close", onclick: (e) => { e.stopPropagation(); closeTab(t.id); } }, "×"))),
+  h("button", { class: "ghost icon tab-add", title: "New terminal", onclick: () => state.selected && openTerminal(state.selected) }, icon("plus")));
+  updateNavCounts();
+}
+
+function activateTab(id) {
+  term.active = id;
+  for (const t of term.tabs) t.pane.classList.toggle("active", t.id === id);
+  renderTabs();
+  const t = activeTerm();
+  if (t) {
+    if (t.onShow) t.onShow();
+    if (t.conn !== state.selected && conn(t.conn)) { state.selected = t.conn; renderList(); }
+  }
+}
+
+function closeTab(id) {
+  const i = term.tabs.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  const t = term.tabs[i];
+  if (t.dispose) t.dispose();
+  t.pane.remove();
+  term.tabs.splice(i, 1);
+  if (term.active === id) {
+    const n = term.tabs[Math.max(0, i - 1)];
+    term.active = n ? n.id : null;
+    if (n) activateTab(n.id);
+  }
+  renderTabs();
+  renderTerminalEmpty();
+}
 
 async function openTerminal(name, opts = {}) {
   const c = conn(name);
   if (!c) { toast(`No connection named ${name}`, "bad"); return null; }
+  if (!opts.background) go("terminal");
   const host = h("div", { class: "term-host" });
   const wrap = h("div", { class: "term-wrap" }, host);
-  const btn = (label, key, fn, title) => h("button", { onclick: fn, title: [title, key ? MOD + key : ""].filter(Boolean).join(" — ") }, label, key ? h("kbd", {}, MOD + key) : null);
-  const recBtn = h("button", { title: "Record this tab (encrypted when a vault exists)" }, "● Record");
-  const toolbar = h("div", { class: "toolbar" },
-    btn("History", "J", () => termHistory(tab), "Pick a command you ran on this server"),
-    btn("Snippets", "S", () => termSnippet(tab), "Insert a saved command"),
-    btn("AI command", "K", () => termAi(tab), "Describe what you need; the command is inserted, not run"),
-    btn("Explain", "L", () => termExplain(tab), "Explain the selection or the screen"),
-    btn("Copy", "C", () => copySel(tab)),
-    btn("Paste", "V", () => pasteInto(tab)),
+  const tb = (label, ic, key, fn, title) => h("button", { onclick: fn, title: [title, key ? MOD + key : ""].filter(Boolean).join(" — ") }, icon(ic), label);
+  const recBtn = h("button", { title: "Record this tab (encrypted when a vault exists)" }, icon("record"), "Record");
+  const toolbar = h("div", { class: "term-toolbar" },
+    tb("History", "history", "J", () => termHistory(tab), "Pick a command you ran on this server"),
+    tb("Snippets", "code", "S", () => termSnippet(tab), "Insert a saved command"),
+    tb("AI Command", "sparkles", "K", () => termAi(tab), "Describe what you need; the command is inserted, not run"),
+    tb("Copy", "copy", "C", () => copySel(tab)),
+    tb("Paste", "clipboard", "V", () => pasteInto(tab)),
     recBtn,
     h("span", { class: "spacer" }),
-    btn("Files", "", () => openFiles(name)),
-    btn("Monitor", "", () => openMonitor(name)));
-  const el = h("div", {}, toolbar, wrap);
-  const term = new Terminal({
-    fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"),
-    fontSize: 13, cursorBlink: true, scrollback: 10000, allowProposedApi: false, theme: termTheme,
-    macOptionIsMeta: true,
+    tb("Files", "folder", "", () => { select(name); go("files"); }),
+    tb("Monitor", "activity", "", () => { select(name); go("connections"); }));
+  const pane = h("div", { class: "term-pane" }, toolbar, wrap);
+  term.area.insertBefore(pane, term.ai.el);
+  const xt = new Terminal({
+    fontFamily: monoFont(), fontSize: fontSize(), lineHeight: 1.15, cursorBlink: true, scrollback: 10000,
+    theme: termTheme(), macOptionIsMeta: true, allowProposedApi: false,
   });
   const fit = new FitAddon.FitAddon();
-  term.loadAddon(fit);
-  const tab = addTab({ kind: "term", title: name, conn: name, el, agent: opts.agent });
-  tab.term = term;
-  term.open(host);
-  try { fit.fit(); } catch (_) {}
-  const ro = new ResizeObserver(() => {
-    if (!el.classList.contains("active")) return;
-    try { fit.fit(); } catch (_) {}
-  });
+  xt.loadAddon(fit);
+  const tab = { id: "t" + term.next++, title: name, conn: name, agent: opts.agent || null, pane, term: xt, fit, ended: false, recording: false };
+  term.tabs.push(tab);
+  renderTerminalEmpty();
+  xt.open(host);
+  const refit = () => { if (pane.classList.contains("active") && state.section === "terminal") { try { fit.fit(); } catch (_) {} } };
+  const ro = new ResizeObserver(refit);
   ro.observe(host);
-  tab.onShow = () => { setTimeout(() => { try { fit.fit(); } catch (_) {} term.focus(); }, 0); };
-  tab.dispose = () => { ro.disconnect(); if (tab.termId) invoke("term_close", { id: tab.termId }); term.dispose(); };
+  tab.onShow = () => setTimeout(() => { refit(); xt.focus(); }, 0);
+  tab.dispose = () => { ro.disconnect(); if (tab.termId) invoke("term_close", { id: tab.termId }); xt.dispose(); };
+  if (!opts.background || !term.active) activateTab(tab.id); else renderTabs();
 
-  term.attachCustomKeyEventHandler((e) => {
+  xt.attachCustomKeyEventHandler((e) => {
     // Keys meant for a dialog never reach the shell.
     if ($("#modal-root").children.length) return false;
     if (e.type !== "keydown") return true;
     const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && e.shiftKey;
     if (!mod) return true;
     const k = e.key.toLowerCase();
-    const map = { j: termHistory, s: termSnippet, k: termAi, l: termExplain, c: copySel, v: pasteInto };
+    const map = { j: termHistory, s: termSnippet, k: termAi, l: () => toggleAi(), c: copySel, v: pasteInto };
     if (map[k]) { e.preventDefault(); map[k](tab); return false; }
     return true;
   });
-  term.onData((data) => { if (tab.termId && !tab.ended) invoke("term_write", { id: tab.termId, data }); });
-  term.onResize(({ cols, rows }) => { if (tab.termId && !tab.ended) invoke("term_resize", { id: tab.termId, cols, rows }); });
+  xt.onData((data) => { if (tab.termId && !tab.ended) invoke("term_write", { id: tab.termId, data }); });
+  xt.onResize(({ cols, rows }) => { if (tab.termId && !tab.ended) invoke("term_resize", { id: tab.termId, cols, rows }); });
   recBtn.addEventListener("click", async () => {
     if (!tab.termId) return;
     try {
-      const r = await call("term_record", { id: tab.termId, cols: term.cols, rows: term.rows });
+      const r = await call("term_record", { id: tab.termId, cols: xt.cols, rows: xt.rows });
       tab.recording = r.recording;
-      recBtn.classList.toggle("active", r.recording);
-      recBtn.textContent = r.recording ? "■ Stop recording" : "● Record";
+      recBtn.classList.toggle("rec-on", r.recording);
+      recBtn.lastChild.textContent = r.recording ? "Stop" : "Record";
       renderTabs();
       toast(r.message, "ok");
     } catch (e) { toast(e.message, "bad"); }
@@ -544,7 +1045,7 @@ async function openTerminal(name, opts = {}) {
 
   const channel = new T.core.Channel();
   channel.onmessage = (ev) => {
-    if (ev.kind === "data") term.write(b64ToBytes(ev.data));
+    if (ev.kind === "data") xt.write(b64ToBytes(ev.data));
     else if (ev.kind === "exit") ended(ev.code);
   };
   const ended = (code) => {
@@ -553,22 +1054,21 @@ async function openTerminal(name, opts = {}) {
     tab.recording = false;
     renderTabs();
     wrap.append(h("div", { class: "ended-bar" },
-      `Session ended${code !== null && code !== undefined ? ` (exit ${code})` : ""}.`,
-      h("button", { class: "small", onclick: () => { closeTab(tab.id); openTerminal(name, opts); } }, "Reconnect"),
+      icon("power"), `Session ended${code !== null && code !== undefined ? ` (exit ${code})` : ""}.`, h("span", { class: "spacer" }),
+      h("button", { class: "primary small", onclick: () => { closeTab(tab.id); openTerminal(name, opts); } }, "Reconnect"),
       h("button", { class: "small", onclick: () => closeTab(tab.id) }, "Close tab")));
   };
 
-  term.write(`\x1b[2mConnecting to ${c.destination}…\x1b[0m\r\n`);
+  xt.write(`\x1b[2mConnecting to ${c.destination}…\x1b[0m\r\n`);
   status(`Connecting to ${name}…`);
   try {
-    tab.termId = await call("open_terminal", { name, cols: term.cols, rows: term.rows, agent: opts.agent || null, onEvent: channel });
-    connected.add(name);
-    renderSidebar();
+    tab.termId = await call("open_terminal", { name, cols: xt.cols, rows: xt.rows, agent: opts.agent || null, onEvent: channel });
     status("");
-    if (state.active === tab.id) term.focus();
+    markConnected(name);
+    if (term.active === tab.id && state.section === "terminal") xt.focus();
   } catch (e) {
     status("");
-    term.write(`\x1b[31m${e.message}\x1b[0m\r\n`);
+    xt.write(`\x1b[31m${e.message}\x1b[0m\r\n`);
     ended(null);
     if (opts.onError) opts.onError(e.message);
   }
@@ -584,20 +1084,26 @@ async function termHistory(tab) {
   tab.term.focus();
 }
 
+async function fillSnippet(command) {
+  const names = await call("snippet_placeholders", { command });
+  const values = [];
+  for (const n of names) {
+    const v = await askText({ title: "Snippet value", label: `Value for {{${n}}}` });
+    if (v === null) return null;
+    values.push([n, v]);
+  }
+  return call("snippet_render", { command, values });
+}
+
 async function termSnippet(tab) {
   try {
     const snippets = await call("snippets_list");
     const items = snippets.map((s) => ({ label: s.name + (s.description ? ` — ${s.description}` : ""), second: s.command, value: s.command }));
     const cmd = await pick({ title: "Snippets — Enter inserts", items });
-    if (!cmd) { tab.term.focus(); return; }
-    const names = await call("snippet_placeholders", { command: cmd });
-    const values = [];
-    for (const n of names) {
-      const v = await askText({ title: "Snippet value", label: `Value for {{${n}}}` });
-      if (v === null) { tab.term.focus(); return; }
-      values.push([n, v]);
+    if (cmd) {
+      const text = await fillSnippet(cmd);
+      if (text !== null) await call("term_insert", { id: tab.termId, text });
     }
-    await call("term_insert", { id: tab.termId, text: await call("snippet_render", { command: cmd, values }) });
   } catch (e) { toast(e.message, "bad"); }
   tab.term.focus();
 }
@@ -621,28 +1127,17 @@ async function termAi(tab) {
   } catch (e) { status(""); toast(e.message, "bad"); tab.term.focus(); }
 }
 
-function screenText(term) {
-  const sel = term.getSelection();
+function screenText(xt) {
+  const sel = xt.getSelection();
   if (sel && sel.trim()) return sel;
-  const buf = term.buffer.active;
+  const buf = xt.buffer.active;
   const lines = [];
-  const end = buf.baseY + term.rows;
+  const end = buf.baseY + xt.rows;
   for (let i = Math.max(0, end - 120); i < end; i++) {
     const l = buf.getLine(i);
     if (l) lines.push(l.translateToString(true));
   }
   return lines.join("\n").replace(/\n+$/, "");
-}
-
-async function termExplain(tab) {
-  const text = screenText(tab.term);
-  if (!text.trim()) { toast("Nothing to explain."); return; }
-  status("Asking Claude to explain…");
-  try {
-    const answer = await call("ai_explain", { name: tab.conn, text });
-    status("");
-    showText("Explanation", answer);
-  } catch (e) { status(""); toast(e.message, "bad"); }
 }
 
 async function copySel(tab) {
@@ -659,124 +1154,129 @@ async function pasteInto(tab) {
   tab.term.focus();
 }
 
+// ---------- AI assistant panel ----------
+
+function buildAiPanel() {
+  const log = h("div", { class: "ai-log" });
+  const input = h("input", { placeholder: "Ask for a command… (Enter)", spellcheck: "false" });
+  const panel = { open: localStorage.getItem("trs.ai") === "1", log, input };
+  const say = (cls, ...content) => { const m = h("div", { class: "ai-msg " + cls }, ...content); log.append(m); log.scrollTop = log.scrollHeight; return m; };
+  const explain = async (label, prefix) => {
+    const t = activeTerm();
+    if (!t) return;
+    const text = screenText(t.term);
+    if (!text.trim()) { toast("Nothing on the screen to look at."); return; }
+    say("user", label);
+    const wait = say("bot faint", "Thinking…");
+    try {
+      wait.replaceWith(h("div", { class: "ai-msg bot" }, await call("ai_explain", { name: t.conn, text: prefix + text })));
+    } catch (e) { wait.replaceWith(h("div", { class: "ai-msg err" }, e.message)); }
+    log.scrollTop = log.scrollHeight;
+  };
+  const ask = async () => {
+    const t = activeTerm();
+    const q = input.value.trim();
+    if (!q || !t) return;
+    input.value = "";
+    say("user", q);
+    const wait = say("bot faint", "Thinking…");
+    try {
+      const s = await call("ai_suggest", { name: t.conn, request: q });
+      wait.replaceWith(h("div", { class: "ai-msg bot" },
+        s.dangerous ? h("div", { style: "color:var(--red); font-weight:600; margin-bottom:6px" }, "⚠ Can destroy data — read it first.") : null,
+        h("div", { class: "cmd" }, s.text),
+        h("div", { class: "acts" },
+          h("button", { class: "small primary", onclick: () => { call("term_insert", { id: t.termId, text: s.insert }); t.term.focus(); } }, "Insert"),
+          h("button", { class: "small", onclick: () => clipboard.writeText(s.insert) }, "Copy"))));
+    } catch (e) { wait.replaceWith(h("div", { class: "ai-msg err" }, e.message)); }
+    log.scrollTop = log.scrollHeight;
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") ask(); });
+  panel.el = h("aside", { class: "ai-panel" + (panel.open ? " open" : "") },
+    h("header", {}, icon("sparkles"), "Terminal AI Assistant", h("span", { class: "spacer" }), h("button", { class: "ghost icon", title: "Close", onclick: () => toggleAi(false) }, icon("x"))),
+    h("div", { class: "quick" },
+      h("button", { onclick: () => explain("Diagnose the error", "Diagnose the error at the end of this terminal output and suggest a fix:\n\n") }, "Diagnose Error"),
+      h("button", { onclick: () => explain("Summarize", "Summarize what happened in this terminal session:\n\n") }, "Summarize"),
+      h("button", { onclick: () => explain("Explain", "") }, "Explain")),
+    log,
+    h("div", { class: "ai-input" }, input, h("button", { class: "primary icon", title: "Ask", onclick: ask }, icon("up"))));
+  if (!log.children.length) say("bot", "I read the visible screen (or your selection) of the active tab. Suggested commands are inserted at the prompt — nothing runs until you press Enter.\nUses your own Claude API key (ANTHROPIC_API_KEY or `ant auth login`).");
+  return panel;
+}
+function toggleAi(force) {
+  term.ai.open = force === undefined ? !term.ai.open : force;
+  term.ai.el.classList.toggle("open", term.ai.open);
+  localStorage.setItem("trs.ai", term.ai.open ? "1" : "0");
+  if (state.section === "terminal") sections.terminal.show();
+  if (term.ai.open) setTimeout(() => term.ai.input.focus(), 0);
+}
+
 // ---------- agents opening tabs ----------
 
 listen("agent-open", async (ev) => {
   const { connection, agent, command } = ev.payload;
-  const current = state.active;
   toast(`AI agent ${agent} opened a tab on ${connection}:\n${command}`);
-  const tab = await openTerminal(connection, {
+  await openTerminal(connection, {
     agent,
+    background: true,
     onError: (msg) => invoke("agent_open_failed", { connection, agent, error: msg }),
   });
-  // Keep the user's tab in front.
-  if (tab && current) activate(current);
 });
 listen("agent-command", (ev) => {
   const { connection, agent, command } = ev.payload;
   status(`Agent ${agent} on ${connection}: ${command}`);
-  const t = state.tabs.find((x) => x.kind === "term" && x.conn === connection && x.agent === agent && !x.ended);
-  if (t && t.id !== state.active) {
-    t.title = connection + " •";
-    renderTabs();
-    const restore = t.onShow;
-    t.onShow = () => { t.title = connection; renderTabs(); t.onShow = restore; restore && restore(); };
-  }
 });
-
-// ---------- monitor ----------
-
-function spark(values, max) {
-  const w = 200, hgt = 40;
-  const m = max || Math.max(1, ...values);
-  const pts = values.map((v, i) => `${(i / Math.max(1, values.length - 1)) * w},${hgt - (v / m) * (hgt - 2) - 1}`).join(" ");
-  return `<svg class="spark" viewBox="0 0 ${w} ${hgt}" preserveAspectRatio="none"><polyline fill="none" stroke="#7aa2f7" stroke-width="1.5" points="${pts}"/></svg>`;
-}
-function barClass(p) { return p >= 90 ? "bar bad" : p >= 75 ? "bar warn" : "bar"; }
-
-function openMonitor(name) {
-  const page = h("div", { class: "page" }, h("div", { class: "empty" }, "Connecting…"));
-  const el = h("div", {}, page);
-  const hist = { cpu: [], mem: [], rx: [], tx: [] };
-  let timer = null, quotaTimer = null, quota = null, busy = false, lastErr = null;
-  const render = (m) => {
-    const card = (k, v, d, extra = "") => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div>${extra}</div>`;
-    const bar = (p) => `<div class="${barClass(p)}"><i style="width:${Math.min(100, p).toFixed(1)}%"></i></div>`;
-    let html = `<div class="row"><h2>${m.hostname}</h2>${m.in_container ? '<span class="badge warn">container limits</span>' : ""}<span class="spacer"></span><span class="sub" style="margin:0">every 2 s</span></div>
-      <div class="sub">${conn(name).destination} · up ${duration(m.uptime_secs)} · load ${m.load.map((x) => x.toFixed(2)).join(" ")}</div>
-      <div class="cards">
-        ${card("CPU", m.cpu_percent.toFixed(1) + "%", `${m.cpus} cores`, bar(m.cpu_percent) + spark(hist.cpu, 100))}
-        ${card("Memory", m.mem_percent.toFixed(1) + "%", `${bytes(m.mem_used_kb * 1024)} of ${bytes(m.mem_total_kb * 1024)}`, bar(m.mem_percent) + spark(hist.mem, 100))}
-        ${card("Disk /", m.disk_percent.toFixed(1) + "%", `${bytes(m.disk_used_kb * 1024)} of ${bytes(m.disk_total_kb * 1024)}`, bar(m.disk_percent))}
-        ${card("Swap", m.swap_percent.toFixed(1) + "%", "", bar(m.swap_percent))}
-        ${card("Network in", bytes(m.rx_bytes_per_sec) + "/s", `total ${bytes(m.rx_total)}`, spark(hist.rx))}
-        ${card("Network out", bytes(m.tx_bytes_per_sec) + "/s", `total ${bytes(m.tx_total)}`, spark(hist.tx))}`;
-    if (quota) {
-      const p = quota.percent;
-      html += card("Traffic this period", p.toFixed(1) + "%", `${(quota.used_bytes / 1e9).toFixed(2)} of ${(quota.limit_bytes / 1e9).toFixed(0)} GB · projected ${(quota.projected_bytes / 1e9).toFixed(1)} GB`, bar(p));
-    }
-    html += "</div>";
-    if (lastErr) html += `<div class="alert warn">${lastErr}</div>`;
-    page.innerHTML = html;
-  };
-  const tick = async () => {
-    if (busy) return;
-    busy = true;
-    try {
-      const { metrics: m } = await call("monitor_sample", { name });
-      lastErr = null;
-      for (const [k, v] of [["cpu", m.cpu_percent], ["mem", m.mem_percent], ["rx", m.rx_bytes_per_sec], ["tx", m.tx_bytes_per_sec]]) {
-        hist[k].push(v); if (hist[k].length > 60) hist[k].shift();
-      }
-      connected.add(name);
-      render(m);
-    } catch (e) {
-      fill(page, h("div", { class: "alert bad" }, e.message), h("button", { onclick: tick }, "Retry"));
-    }
-    busy = false;
-  };
-  const loadQuota = async () => {
-    if (!(conn(name) || {}).quota) return;
-    try { quota = await call("quota_status", { name }); } catch (e) { lastErr = "Traffic quota: " + e.message; }
-  };
-  const tab = addTab({ kind: "monitor", title: `Monitor · ${name}`, conn: name, el });
-  tab.onShow = () => {
-    if (!timer) { tick(); timer = setInterval(tick, 2000); }
-    if (!quotaTimer) { loadQuota(); quotaTimer = setInterval(loadQuota, 60000); }
-  };
-  tab.onHide = () => { clearInterval(timer); timer = null; clearInterval(quotaTimer); quotaTimer = null; };
-  tab.dispose = tab.onHide;
-  tab.onShow();
-}
 
 // ---------- files ----------
 
-function openFiles(name) {
+const files = {
+  byConn: new Map(), // name → { el, local, remote, ... }
+  show() {
+    const v = view("files");
+    const c = conn(state.selected);
+    if (!c) return needConnection(v, "files");
+    let f = this.byConn.get(c.name);
+    if (!f) { f = buildFiles(c.name); this.byConn.set(c.name, f); v.append(f.el); }
+    for (const [n, x] of this.byConn) x.el.style.display = n === c.name ? "flex" : "none";
+    if (!v.contains(f.el)) v.append(f.el);
+    for (const ch of [...v.children]) if (![...this.byConn.values()].some((x) => x.el === ch)) ch.remove();
+    head([icon("folder", "lg"), "Files", h("span", { class: "faint", style: "font-weight:400" }, "· " + c.name)], [
+      h("label", { class: "switch hint" }, h("input", { type: "checkbox", checked: f.showHidden, onchange: (e) => { f.showHidden = e.target.checked; f.render(f.local); f.render(f.remote); } }), "Hidden files"),
+    ]);
+  },
+};
+sections.files = files;
+
+function buildFiles(name) {
+  const f = { showHidden: false, transfers: [] };
   const mkPane = (side) => {
     const p = { side, path: "", entries: [], sel: null };
     p.input = h("input", { spellcheck: "false", onkeydown: (e) => { if (e.key === "Enter") load(p, p.input.value); } });
     p.body = h("div", { class: "pane-body" });
+    p.foot = h("div", { class: "pane-foot" });
+    const btn = (ic, title, fn, cls = "") => h("button", { class: "ghost icon " + cls, title, onclick: fn }, icon(ic));
     p.el = h("div", { class: "pane" },
       h("div", { class: "pane-head" },
-        h("span", { class: "title" }, side === "local" ? "This computer" : name),
+        h("span", { class: "where" }, icon(side === "local" ? "folder" : "server"), side === "local" ? "This computer" : name),
         p.input,
-        h("button", { class: "small", title: "Up", onclick: () => load(p, side === "local" ? joinLocal(p.path, "..") : joinRemote(p.path, "..")) }, "↑"),
-        h("button", { class: "small", title: "Refresh", onclick: () => load(p, p.path) }, "⟳"),
-        h("button", { class: "small", title: "New folder", onclick: () => mkdir(p) }, "+ Folder"),
-        h("button", { class: "small danger", title: "Delete", onclick: () => del(p) }, "Delete"),
-        side === "remote" ? h("button", { class: "small", title: "Edit a text file", onclick: () => edit(p) }, "Edit") : null),
-      p.body);
+        btn("up", "Up one folder", () => load(p, side === "local" ? joinLocal(p.path, "..") : joinRemote(p.path, ".."))),
+        btn("refresh", "Refresh", () => load(p, p.path)),
+        side === "remote" ? btn("plus", "New folder", () => mkdir(p)) : null,
+        side === "remote" ? btn("edit", "Edit the selected text file", () => edit(p)) : null,
+        side === "remote" ? btn("trash", "Delete the selected item", () => del(p), "danger") : null),
+      p.body, p.foot,
+      side === "remote" ? h("div", { class: "dropzone" }, "Drop files to upload to " + name) : null);
     return p;
   };
   const local = mkPane("local"), remote = mkPane("remote");
-  const progress = h("div", { class: "progress", style: "display:none" });
-  const panes = h("div", { class: "panes" },
-    local.el,
-    h("div", { class: "mid" },
-      h("button", { title: "Upload the selected local file", onclick: () => copy("up") }, "Upload →"),
-      h("button", { title: "Download the selected remote file", onclick: () => copy("down") }, "← Download")),
-    remote.el);
-  const el = h("div", {}, panes, progress);
+  f.local = local; f.remote = remote;
+  const transfersEl = h("div", { class: "transfers card" });
+  const mid = h("div", { class: "row nowrap", style: "justify-content:center; padding:10px 0 0" },
+    h("button", { title: "Upload the selected local file", onclick: () => copy("up") }, icon("upload"), "Upload"),
+    h("button", { title: "Download the selected remote file", onclick: () => copy("down") }, icon("download"), "Download"));
+  f.el = h("div", { style: "display:flex; flex-direction:column; flex:1; min-height:0" },
+    h("div", { class: "files" }, local.el, remote.el), mid, transfersEl);
+  f.dropTarget = remote.el;
 
   async function load(p, path) {
     try {
@@ -786,8 +1286,9 @@ function openFiles(name) {
       render(p);
     } catch (e) { toast(e.message, "bad"); p.input.value = p.path; }
   }
+  f.load = load;
   function render(p) {
-    const rows = [{ name: "..", kind: "dir", size: 0 }, ...p.entries.filter((e) => !e.name.startsWith(".") || showHidden)];
+    const rows = [{ name: "..", kind: "dir", size: 0 }, ...p.entries.filter((e) => !e.name.startsWith(".") || f.showHidden)];
     const tbody = h("tbody");
     for (const e of rows) {
       const isDir = e.kind === "dir";
@@ -799,43 +1300,71 @@ function openFiles(name) {
           else if (p.side === "remote") { p.sel = e.name; edit(p); }
         },
       },
-      h("td", { class: "name" + (isDir ? " is-dir" : "") }, isDir && e.name !== ".." ? e.name + "/" : e.name),
-      h("td", { class: "num" }, isDir ? "" : bytes(e.size)),
-      h("td", { class: "mono", style: "color:var(--muted)" }, e.modified ? new Date(e.modified * 1000).toLocaleString() : "")));
+      h("td", { class: "name" + (isDir ? " is-dir" : "") }, icon(isDir ? "folder" : "file"), e.name),
+      h("td", { class: "num faint" }, isDir ? "" : bytes(e.size)),
+      h("td", { class: "mono faint" }, e.name === ".." ? "" : perms(e.kind, e.mode)),
+      h("td", { class: "faint", style: "white-space:nowrap" }, e.modified ? new Date(e.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "")));
     }
-    fill(p.body, h("table", {}, tbody));
+    fill(p.body, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Size"), h("th", {}, "Permissions"), h("th", {}, "Modified"))), tbody));
+    const n = rows.length - 1;
+    const hidden = p.entries.length - n;
+    fill(p.foot, hidden ? `${hidden} hidden · ` : "", `${n} item${n === 1 ? "" : "s"}`, p.sel && p.sel !== ".." ? ` · ${p.sel} selected` : "");
   }
-  let showHidden = false;
+  f.render = render;
   const selected = (p) => p.entries.find((e) => e.name === p.sel);
+
+  function renderTransfers() {
+    if (!f.transfers.length) {
+      fill(transfersEl, h("div", { class: "card-head", style: "margin:0" }, icon("download"), h("h2", {}, "Transfers"), h("span", { class: "spacer" }),
+        h("span", { class: "faint" }, "Select a file and press Upload or Download, or drop files on the server pane.")));
+      return;
+    }
+    fill(transfersEl,
+      h("div", { class: "card-head" }, icon("download"), h("h2", {}, "Transfers"), h("span", { class: "spacer" }),
+        h("button", { class: "link", onclick: () => { f.transfers = f.transfers.filter((t) => t.state === "running"); renderTransfers(); } }, "Clear finished")),
+      f.transfers.slice(-6).reverse().map((t) => h("div", { class: "transfer" },
+        icon(t.dir === "up" ? "upload" : "download"),
+        h("span", { class: "n", title: t.label }, t.label),
+        h("div", { class: "bar" + (t.state === "done" ? " ok" : t.state === "error" ? " bad" : "") }, h("i", { id: t.id, style: `width:${t.state === "running" ? t.pct || 0 : 100}%` })),
+        h("span", { class: "s " + (t.state === "done" ? "ok" : t.state === "error" ? "bad" : ""), title: t.message || "" },
+          t.state === "done" ? (t.dir === "up" ? "Uploaded" : "Downloaded") : t.state === "error" ? "Failed" : `${Math.round(t.pct || 0)}%`))));
+  }
+  f.renderTransfers = renderTransfers;
+
+  async function transfer(dir, label, run, refresh) {
+    const t = { id: "x" + Date.now() + Math.random().toString(36).slice(2, 6), dir, label, state: "running", pct: 0 };
+    f.transfers.push(t);
+    renderTransfers();
+    try {
+      t.message = await run(t.id);
+      t.state = "done";
+    } catch (err) {
+      t.state = "error"; t.message = err.message; toast(err.message, "bad");
+    }
+    renderTransfers();
+    await load(refresh, refresh.path);
+  }
+  f.uploadPaths = async (paths) => {
+    for (const path of paths) {
+      await transfer("up", `${baseName(path)} → ${remote.path}`, (id) => call("upload", { name, local: path, remoteDir: remote.path, transferId: id }), remote);
+    }
+  };
   async function copy(dir) {
     const src = dir === "up" ? local : remote;
     const e = selected(src);
     if (!e || e.kind !== "file") { toast("Select a file first (folders are copied one file at a time).", "bad"); return; }
-    const id = "x" + Date.now();
-    progress.style.display = "flex";
-    fill(progress, h("span", {}, `${dir === "up" ? "Uploading" : "Downloading"} ${e.name}`), h("div", { class: "bar" }, h("i", { id, style: "width:0%" })));
-    try {
-      const msg = dir === "up"
-        ? await call("upload", { name, local: joinLocal(local.path, e.name), remoteDir: remote.path, transferId: id })
-        : await call("download", { name, remote: joinRemote(remote.path, e.name), localDir: local.path, total: e.size, transferId: id });
-      toast(msg, "ok");
-      await load(dir === "up" ? remote : local, (dir === "up" ? remote : local).path);
-    } catch (err) { toast(err.message, "bad"); }
-    progress.style.display = "none";
+    if (dir === "up") await f.uploadPaths([joinLocal(local.path, e.name)]);
+    else await transfer("down", `${e.name} → ${local.path}`, (id) => call("download", { name, remote: joinRemote(remote.path, e.name), localDir: local.path, total: e.size, transferId: id }), local);
   }
   async function mkdir(p) {
     const n = await askText({ title: "New folder", label: `In ${p.path}` });
     if (!n) return;
-    try {
-      if (p.side === "remote") await call("remote_mkdir", { name, path: joinRemote(p.path, n) });
-      else toast("Create local folders with your file manager.");
-      await load(p, p.path);
-    } catch (e) { toast(e.message, "bad"); }
+    try { await call("remote_mkdir", { name, path: joinRemote(p.path, n) }); await load(p, p.path); }
+    catch (e) { toast(e.message, "bad"); }
   }
   async function del(p) {
     const e = selected(p);
     if (!e || e.name === "..") return;
-    if (p.side === "local") { toast("Delete local files with your file manager."); return; }
     if (!(await dialog.ask(`Delete ${joinRemote(p.path, e.name)} on ${name}?`, { title: "Delete", kind: "warning" }))) return;
     try { await call("remote_delete", { name, path: joinRemote(p.path, e.name), dir: e.kind === "dir" }); await load(p, p.path); }
     catch (err) { toast(err.message, "bad"); }
@@ -861,194 +1390,453 @@ function openFiles(name) {
       } }],
     });
   }
-  const off = listen("transfer-progress", (ev) => {
-    const bar = document.getElementById(ev.payload.id);
-    if (bar) bar.style.width = (ev.payload.total ? (100 * ev.payload.done) / ev.payload.total : 100) + "%";
-  });
-  const tab = addTab({ kind: "files", title: `Files · ${name}`, conn: name, el });
-  tab.dispose = () => off.then((f) => f());
-  const hiddenToggle = h("label", { class: "switch hint", style: "margin-top:6px" }, h("input", { type: "checkbox", onchange: (e) => { showHidden = e.target.checked; render(local); render(remote); } }), "hidden files");
-  panes.querySelector(".mid").append(hiddenToggle);
+  renderTransfers();
   load(local, null);
   load(remote, null);
+  return f;
 }
 
-// ---------- docker ----------
-
-function openDocker(name) {
-  const page = h("div", { class: "page" }, h("div", { class: "empty" }, "Loading…"));
-  const el = h("div", {}, page);
-  const act = async (fn, args, label) => {
-    status(label);
-    try { await call(fn, args); toast(label.replace("…", " done."), "ok"); } catch (e) { toast(e.message, "bad"); }
-    status("");
-    load();
-  };
-  async function load() {
-    try {
-      const d = await call("docker_overview", { name });
-      // docker's own field names, as `docker ... --format json` prints them
-      const containers = d.containers.map((c) => ({ name: c.Names, image: c.Image, state: c.State, status: c.Status, ports: c.Ports }));
-      const compose = d.compose.map((p) => ({ name: p.Name, status: p.Status, config_files: p.ConfigFiles }));
-      const stats = new Map(d.stats.map((s) => [s.Name, { cpu: s.CPUPerc, mem_usage: s.MemUsage }]));
-      const rows = containers.map((c) => {
-        const s = stats.get(c.name);
-        const running = c.state === "running";
-        return h("tr", {},
-          h("td", {}, h("b", {}, c.name), h("div", { class: "hint mono" }, c.image)),
-          h("td", {}, h("span", { class: "badge " + (running ? "ok" : c.state === "exited" ? "bad" : "warn") }, c.state), h("div", { class: "hint" }, c.status)),
-          h("td", { class: "num" }, s ? s.cpu : "—"),
-          h("td", { class: "num" }, s ? s.mem_usage : "—"),
-          h("td", { class: "mono hint" }, c.ports || ""),
-          h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" },
-            running ? h("button", { class: "small", onclick: () => act("docker_container", { name, container: c.name, action: "stop" }, `Stopping ${c.name}…`) }, "Stop")
-                    : h("button", { class: "small", onclick: () => act("docker_container", { name, container: c.name, action: "start" }, `Starting ${c.name}…`) }, "Start"),
-            h("button", { class: "small", onclick: () => act("docker_container", { name, container: c.name, action: "restart" }, `Restarting ${c.name}…`) }, "Restart"),
-            h("button", { class: "small", onclick: async () => { try { showText(`Logs · ${c.name}`, await call("docker_logs", { name, container: c.name })); } catch (e) { toast(e.message, "bad"); } } }, "Logs"))));
-      });
-      fill(page, 
-        h("div", { class: "row" }, h("h2", {}, `Docker on ${name}`), h("span", { class: "spacer" }), h("button", { onclick: load }, "Refresh")),
-        h("div", { class: "sub" }, `${containers.length} containers, ${containers.filter((c) => c.state === "running").length} running`),
-        containers.length ? h("table", {}, h("thead", {}, h("tr", {}, ...["Container", "State", "CPU", "Memory", "Ports", ""].map((x, i) => h("th", { class: i === 2 || i === 3 ? "num" : "" }, x)))), h("tbody", {}, rows)) : h("div", { class: "empty" }, "No containers."),
-        h("h3", {}, "Compose projects"),
-        compose.length ? h("table", {}, h("tbody", {}, compose.map((p) => h("tr", {},
-          h("td", {}, h("b", {}, p.name)), h("td", {}, p.status), h("td", { class: "mono hint" }, p.config_files || ""),
-          h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" },
-            ...["start", "stop", "restart"].map((a) => h("button", { class: "small", onclick: () => act("docker_compose", { name, project: p.name, action: a }, `${a} ${p.name}…`) }, a))))))))
-          : h("div", { class: "empty" }, "No Compose projects."));
-    } catch (e) {
-      fill(page, h("h2", {}, `Docker on ${name}`), h("div", { class: "alert bad" }, e.message), h("button", { onclick: load }, "Retry"));
-    }
+listen("transfer-progress", (ev) => {
+  for (const f of files.byConn.values()) {
+    const t = f.transfers.find((x) => x.id === ev.payload.id);
+    if (!t) continue;
+    t.pct = ev.payload.total ? (100 * ev.payload.done) / ev.payload.total : 100;
+    const bar = document.getElementById(t.id);
+    if (bar) bar.style.width = t.pct + "%";
+    const s = bar && bar.closest(".transfer").querySelector(".s");
+    if (s && t.state === "running") s.textContent = Math.round(t.pct) + "%";
   }
-  addTab({ kind: "docker", title: `Docker · ${name}`, conn: name, el });
-  load();
+});
+
+// Files dropped on the window: upload when they land on the server pane.
+(function dragDrop() {
+  const wv = T.webviewWindow && T.webviewWindow.getCurrentWebviewWindow && T.webviewWindow.getCurrentWebviewWindow();
+  if (!wv || !wv.onDragDropEvent) return;
+  const target = () => {
+    if (state.section !== "files") return null;
+    const f = files.byConn.get(state.selected);
+    return f || null;
+  };
+  const over = (pos) => {
+    const f = target();
+    if (!f || !pos) return null;
+    const r = f.dropTarget.getBoundingClientRect();
+    const x = pos.x / devicePixelRatio, y = pos.y / devicePixelRatio;
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom ? f : null;
+  };
+  wv.onDragDropEvent((ev) => {
+    const p = ev.payload;
+    const f = target();
+    if (f) f.dropTarget.classList.toggle("drop", (p.type === "over" || p.type === "enter") && !!over(p.position));
+    if (p.type === "drop") {
+      const hit = over(p.position);
+      if (f) f.dropTarget.classList.remove("drop");
+      if (hit && p.paths && p.paths.length) hit.uploadPaths(p.paths);
+    }
+    if (p.type === "leave" && f) f.dropTarget.classList.remove("drop");
+  });
+})();
+
+// ---------- containers ----------
+
+sections.containers = {
+  show() {
+    const v = view("containers");
+    const c = conn(state.selected);
+    if (!c) return needConnection(v, "containers");
+    const name = c.name;
+    const reload = () => this.show();
+    head([icon("box", "lg"), "Containers", h("span", { class: "faint", style: "font-weight:400" }, "· " + name)],
+      [h("button", { class: "ghost", onclick: reload }, icon("refresh"), "Refresh")]);
+    const page = h("div", { class: "page" }, h("div", { class: "empty" }, "Loading containers…"));
+    fill(v, page);
+    const act = async (fn, args, label) => {
+      status(label);
+      try { await call(fn, args); toast(label.replace("…", " done."), "ok"); } catch (e) { toast(e.message, "bad"); }
+      status("");
+      if (state.section === "containers" && state.selected === name) reload();
+    };
+    call("docker_overview", { name }).then((d) => {
+      if (state.section !== "containers" || state.selected !== name) return;
+      const containers = d.containers.map((x) => ({ name: x.Names, image: x.Image, state: x.State, status: x.Status, ports: x.Ports }));
+      const compose = d.compose.map((p) => ({ name: p.Name, status: p.Status, config_files: p.ConfigFiles }));
+      const stats = new Map(d.stats.map((s) => [s.Name, { cpu: s.CPUPerc, mem: s.MemUsage }]));
+      const running = containers.filter((x) => x.state === "running").length;
+      fill(page,
+        h("div", { class: "row", style: "margin-bottom:12px" },
+          h("span", { class: "pill ok" }, `${running} running`),
+          h("span", { class: "pill plain" }, `${containers.length - running} stopped`),
+          h("span", { class: "pill plain" }, `${compose.length} Compose project${compose.length === 1 ? "" : "s"}`)),
+        containers.length ? h("div", { class: "ctr-grid" }, containers.map((x) => {
+          const s = stats.get(x.name);
+          const on = x.state === "running";
+          const a = (label, action, cls = "") => h("button", { class: "small " + cls, onclick: () => act("docker_container", { name, container: x.name, action }, `${label} ${x.name}…`) }, label);
+          return h("div", { class: "card ctr" },
+            h("div", { class: "top" }, h("div", { class: "ic" + (on ? "" : " off") }, icon("box")),
+              h("div", { style: "min-width:0; flex:1" }, h("div", { class: "nm" }, x.name), h("div", { class: "img" }, x.image)),
+              h("span", { class: "pill " + (on ? "ok" : x.state === "exited" ? "bad" : "warn") }, x.status || x.state)),
+            h("div", { class: "metrics" }, h("span", {}, "CPU", h("b", {}, s ? s.cpu : "—")), h("span", {}, "MEM", h("b", {}, s ? s.mem.split("/")[0].trim() : "—"))),
+            h("div", { class: "ports", title: x.ports || "" }, x.ports || "no published ports"),
+            h("div", { class: "row" },
+              on ? a("Stop", "stop") : a("Start", "start", "primary"),
+              a("Restart", "restart"),
+              h("button", { class: "small", onclick: async () => { try { showText(`Logs · ${x.name}`, await call("docker_logs", { name, container: x.name })); } catch (e) { toast(e.message, "bad"); } } }, "Logs")));
+        })) : h("div", { class: "card empty" }, "No containers on this server."),
+        h("h3", {}, "Compose projects"),
+        h("div", { class: "card" }, compose.length ? h("table", {}, h("tbody", {}, compose.map((p) => h("tr", {},
+          h("td", {}, h("b", {}, p.name)), h("td", { class: "muted" }, p.status), h("td", { class: "mono faint" }, p.config_files || ""),
+          h("td", { class: "num" }, h("div", { class: "row nowrap", style: "justify-content:flex-end" },
+            ...["start", "stop", "restart"].map((a) => h("button", { class: "small", onclick: () => act("docker_compose", { name, project: p.name, action: a }, `${a} ${p.name}…`) }, a))))))))
+          : h("div", { class: "empty" }, "No Compose projects.")));
+    }).catch((e) => {
+      if (state.section !== "containers" || state.selected !== name) return;
+      fill(page, dockerProblem(e.message, reload));
+    });
+  },
+};
+
+/** Explain the usual reasons `docker` fails, keeping the raw error visible. */
+function dockerProblem(msg, retry) {
+  let title = "Docker could not be reached", text = "";
+  if (/command not found|docker: not found/i.test(msg)) {
+    title = "Docker is not installed"; text = "This server has no docker command.";
+  } else if (/permission denied/i.test(msg)) {
+    title = "No permission to use Docker"; text = "Add this user to the docker group (sudo usermod -aG docker USER), then log in again.";
+  } else if (/docker\.sock|daemon|Cannot connect/i.test(msg)) {
+    title = "Docker is not running"; text = "The docker command is installed, but its daemon is not running (or uses another socket).";
+  }
+  return h("div", { class: "empty-state" }, icon("box"), h("h2", {}, title), text ? h("div", {}, text) : null,
+    h("pre", { class: "out", style: "max-width:720px; text-align:left; font-size:11.5px" }, msg),
+    h("button", { onclick: retry }, icon("refresh"), "Try again"));
 }
 
 // ---------- security ----------
 
-function openSecurity(name) {
-  const page = h("div", { class: "page" });
-  const el = h("div", {}, page);
-  async function run() {
-    fill(page, h("h2", {}, `Security audit · ${name}`), h("div", { class: "empty" }, "Reading the SSH auth log (read-only)…"));
-    try {
-      const r = await call("security_audit", { name });
+sections.security = {
+  show() {
+    const v = view("security");
+    const c = conn(state.selected);
+    if (!c) return needConnection(v, "security audit");
+    const name = c.name;
+    const run = () => this.show();
+    head([icon("shield", "lg"), "Security audit", h("span", { class: "faint", style: "font-weight:400" }, "· " + name)],
+      [h("button", { class: "ghost", onclick: run }, icon("refresh"), "Run again")]);
+    const page = h("div", { class: "page narrow" }, h("div", { class: "empty" }, "Reading the SSH auth log (read-only)…"));
+    fill(v, page);
+    call("security_audit", { name }).then((r) => {
+      if (state.section !== "security" || state.selected !== name) return;
       const ipRows = (list, bad) => list.map((ip) => h("tr", {},
         h("td", { class: "mono" }, ip.ip), h("td", { class: "num" }, String(ip.failures)), h("td", { class: "num" }, String(ip.successes)),
-        h("td", { class: "hint" }, (ip.users_tried || []).slice(0, 6).join(", ")), h("td", { class: "hint" }, ip.first_seen || ""), h("td", { class: "hint" }, ip.last_seen || ""),
+        h("td", { class: "muted" }, (ip.users_tried || []).slice(0, 6).join(", ")), h("td", { class: "faint" }, ip.first_seen || ""), h("td", { class: "faint" }, ip.last_seen || ""),
         h("td", {}, bad ? h("span", { class: "badge bad" }, "logged in after failures") : h("span", { class: "badge warn" }, "brute force"))));
-      const head = h("thead", {}, h("tr", {}, ...["Address", "Failed", "Succeeded", "Users tried", "First", "Last", ""].map((x, i) => h("th", { class: i === 1 || i === 2 ? "num" : "" }, x))));
-      fill(page, 
-        h("div", { class: "row" }, h("h2", {}, `Security audit · ${name}`), h("span", { class: "spacer" }), h("button", { onclick: run }, "Run again")),
-        h("div", { class: "sub" }, `${r.lines_read} log lines · ${r.total_failures} failed logins · ${r.total_successes} successful logins`),
+      const head2 = () => h("thead", {}, h("tr", {}, ...["Address", "Failed", "Succeeded", "Users tried", "First", "Last", ""].map((x, i) => h("th", { class: i === 1 || i === 2 ? "num" : "" }, x))));
+      const stat = (k, v2, cls = "") => h("div", { class: "card", style: "margin:0" }, h("div", { class: "faint" }, k), h("div", { style: "font-size:22px; font-weight:700", class: cls }, v2));
+      fill(page,
+        h("div", { style: "display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-bottom:14px" },
+          stat("Log lines read", String(r.lines_read)), stat("Failed logins", String(r.total_failures)), stat("Successful logins", String(r.total_successes))),
         r.likely_compromised.length
-          ? h("div", { class: "alert bad" }, h("b", {}, "⚠ Possible successful brute force. "), "These addresses logged in after many failures. Check those logins now.")
-          : h("div", { class: "alert ok" }, "✓ No address logged in successfully after 5 or more failures."),
-        r.likely_compromised.length ? h("table", {}, head.cloneNode(true), h("tbody", {}, ipRows(r.likely_compromised, true))) : null,
+          ? h("div", { class: "alert bad" }, icon("shield"), h("div", {}, h("b", {}, "Possible successful brute force. "), "These addresses logged in after many failures. Check those logins now."))
+          : h("div", { class: "alert ok" }, icon("check"), "No address logged in successfully after 5 or more failures."),
+        r.likely_compromised.length ? h("div", { class: "card" }, h("table", {}, head2(), h("tbody", {}, ipRows(r.likely_compromised, true)))) : null,
         h("h3", {}, "Suspicious addresses"),
-        r.suspicious.length ? h("table", {}, head, h("tbody", {}, ipRows(r.suspicious, false))) : h("div", { class: "empty" }, "None."),
+        h("div", { class: "card" }, r.suspicious.length ? h("table", {}, head2(), h("tbody", {}, ipRows(r.suspicious, false))) : h("div", { class: "empty" }, "None.")),
         h("h3", {}, "Recent successful logins"),
-        r.accepted && r.accepted.length ? h("table", {}, h("tbody", {}, r.accepted.slice(-30).reverse().map(([time, user, ip, method]) => h("tr", {},
-          h("td", { class: "hint" }, time), h("td", {}, user), h("td", { class: "mono" }, ip), h("td", { class: "hint" }, method))))) : h("div", { class: "empty" }, "None in the log."));
-    } catch (e) {
-      fill(page, h("h2", {}, `Security audit · ${name}`), h("div", { class: "alert bad" }, e.message), h("button", { onclick: run }, "Retry"));
+        h("div", { class: "card" }, r.accepted && r.accepted.length ? h("table", {}, h("tbody", {}, r.accepted.slice(-30).reverse().map(([time, user, ip, method]) => h("tr", {},
+          h("td", { class: "faint" }, time), h("td", {}, user), h("td", { class: "mono" }, ip), h("td", {}, h("span", { class: "badge" + (method === "password" ? " warn" : " ok") }, method))))))
+          : h("div", { class: "empty" }, "None in the log.")));
+    }).catch((e) => {
+      if (state.section !== "security" || state.selected !== name) return;
+      fill(page, h("div", { class: "alert bad" }, e.message), h("button", { onclick: run }, "Retry"));
+    });
+  },
+};
+
+// ---------- network monitor ----------
+
+sections.network = {
+  range: "24h",
+  show() {
+    const v = view("network");
+    const c = conn(state.selected);
+    if (!c) return needConnection(v, "network checks");
+    const name = c.name;
+    const runBtn = h("button", { class: "primary", onclick: () => run() }, icon("activity"), "Run check");
+    head([icon("activity", "lg"), "Network Monitor", h("span", { class: "faint", style: "font-weight:400" }, "· " + name)], [runBtn]);
+    const page = h("div", { class: "page narrow" });
+    fill(v, page);
+    const pingTxt = (p) => (p ? `${p.loss_percent.toFixed(0)}% loss · ${fmtN(p.avg_ms, "ms")}` : "—");
+    const draw = (history, comparisons) => {
+      const last = history[history.length - 1];
+      const worse = (comparisons || []).filter((x) => x.degraded);
+      const bad = last && ((last.errors && last.errors.length) || worse.length);
+      const spans = { "1h": 3600e3, "24h": 86400e3, "7d": 7 * 86400e3 };
+      const recent = history.filter((r) => Date.now() - new Date(r.time).getTime() <= spans[this.range]);
+      const card = (k, val, d) => h("div", { class: "card", style: "margin:0" }, h("div", { class: "faint" }, k), h("div", { style: "font-size:20px; font-weight:700; margin:2px 0" }, val), h("div", { class: "faint" }, d));
+      const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+      fill(page,
+        h("div", { class: "card hero-card" },
+          h("div", { class: "hero-top" },
+            h("div", { class: "task", style: "border:0; padding:0; flex:1" },
+              h("div", { class: "ic" + (bad ? " bad" : "") }, icon("wave")),
+              h("div", {}, h("div", { class: "t" }, "Network path to " + name),
+                h("div", { class: "d" }, last ? `Last tested ${ago(last.time)} · kept for 7 days · compared with the 24-hour median` : "Measures SSH round trip, throughput over SSH (4 MiB each way) and packet loss."))),
+            last ? (bad ? h("span", { class: "pill warn" }, "Issues") : h("span", { class: "pill ok" }, "Healthy")) : null),
+          worse.length ? h("div", { class: "alert warn", style: "margin:0" }, "Worse than usual: " + worse.map((x) => `${x.metric} (${x.value.toFixed(1)} vs ${x.median_24h.toFixed(1)})`).join(", ")) : null,
+          last && last.errors && last.errors.length ? h("div", { class: "alert bad", style: "margin:0; white-space:pre-wrap" }, last.errors.join("\n")) : null),
+        last ? h("div", { style: "display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:14px" },
+          card("SSH round trip", fmtN(last.ssh_rtt_ms, "ms"), "jitter " + fmtN(last.jitter_ms, "ms")),
+          card("Download", fmtN(last.down_mbps, "Mbit/s"), "server → here"),
+          card("Upload", fmtN(last.up_mbps, "Mbit/s"), "here → server"),
+          card("Here → server", pingTxt(last.local_ping), "ICMP ping"),
+          card("Server → internet", pingTxt(last.remote_ping), "ping from the server")) : null,
+        h("div", { class: "card" },
+          h("div", { class: "card-head" }, icon("activity"), h("h2", {}, "Trend"), h("span", { class: "spacer" }),
+            h("div", { class: "seg" }, ["1h", "24h", "7d"].map((r) => h("button", { class: r === this.range ? "on" : "", onclick: () => { this.range = r; draw(history, comparisons); } }, r)))),
+          recent.length > 1 ? h("div", { class: "charts", style: "margin-top:0" },
+            h("div", {}, h("div", { class: "chart-head" }, h("b", {}, "Round trip"), h("span", { class: "r" }, "ms")),
+              h("div", { class: "chart", html: areaChart([recent.map((r) => r.ssh_rtt_ms || 0)], Math.max(1, ...recent.map((r) => r.ssh_rtt_ms || 0)) * 1.15, [cssVar("--primary")]) })),
+            h("div", {}, h("div", { class: "chart-head" }, h("b", {}, "Throughput"), h("span", { class: "r" }, "Mbit/s ↓ ↑")),
+              h("div", { class: "chart", html: areaChart([recent.map((r) => r.down_mbps || 0), recent.map((r) => r.up_mbps || 0)], Math.max(1, ...recent.map((r) => Math.max(r.down_mbps || 0, r.up_mbps || 0))) * 1.15, [cssVar("--teal"), cssVar("--purple")]) })))
+            : h("div", { class: "empty" }, "Two or more checks in this period draw a trend.")),
+        h("div", { class: "card" },
+          h("div", { class: "card-head" }, icon("history"), h("h2", {}, "History"), h("span", { class: "spacer" }),
+            h("label", { class: "switch hint" }, h("input", { type: "checkbox", checked: c.netcheck, onchange: (e) => setFlag(c, "netcheck", e.target.checked) }), "Scheduled checks (termirustin net watch)")),
+          history.length ? h("table", {},
+            h("thead", {}, h("tr", {}, ...["Time", "RTT", "Jitter", "Down", "Up", "Here → server", "Server → internet"].map((x) => h("th", {}, x)))),
+            h("tbody", {}, history.slice().reverse().slice(0, 50).map((r) => h("tr", {},
+              h("td", { class: "faint" }, new Date(r.time).toLocaleString([], { dateStyle: "short", timeStyle: "short" })),
+              h("td", {}, fmtN(r.ssh_rtt_ms, "ms")), h("td", {}, fmtN(r.jitter_ms, "ms")),
+              h("td", {}, fmtN(r.down_mbps, "Mbit/s")), h("td", {}, fmtN(r.up_mbps, "Mbit/s")),
+              h("td", {}, pingTxt(r.local_ping)), h("td", {}, pingTxt(r.remote_ping))))))
+            : h("div", { class: "empty" }, "No results yet.")));
+    };
+    const run = async () => {
+      runBtn.disabled = true;
+      status(`Checking the network path to ${name}…`);
+      try {
+        const r = await call("net_check", { name });
+        markConnected(name);
+        if (state.section === "network" && state.selected === name) draw(r.history, r.comparisons);
+      } catch (e) { toast(e.message, "bad"); }
+      runBtn.disabled = false;
+      status("");
+    };
+    call("net_history", { name }).then((hst) => { if (state.section === "network" && state.selected === name) draw(hst, []); }, () => draw([], []));
+  },
+};
+
+// ---------- logs (recordings) ----------
+
+let vaultPass = null;
+async function getVaultPass() {
+  if (vaultPass) return vaultPass;
+  const p = await askText({ title: "Recording vault", label: "Passphrase of the recording vault", secret: true });
+  if (p) vaultPass = p;
+  return p;
+}
+
+const player = { term: null, timer: null };
+
+sections.logs = {
+  show() {
+    const v = view("logs");
+    this.stopPlayer();
+    head([icon("scroll", "lg"), "Logs"], [h("button", { class: "ghost", onclick: () => this.show() }, icon("refresh"), "Refresh")]);
+    const page = h("div", { class: "page narrow" });
+    fill(v, page);
+    call("recordings").then((data) => this.list(page, data), (e) => fill(page, h("div", { class: "alert bad" }, e.message)));
+  },
+  hide() { this.stopPlayer(); },
+  stopPlayer() {
+    clearTimeout(player.timer);
+    if (player.term) { player.term.dispose(); player.term = null; }
+  },
+  list(page, v) {
+    const search = h("input", { placeholder: "Search the text of every recording…", style: "flex:1" });
+    const results = h("div");
+    const doSearch = async () => {
+      if (!search.value.trim()) return;
+      const pass = v.recordings.some((r) => r.encrypted) ? await getVaultPass() : null;
+      try {
+        const [hits, locked] = await call("recordings_search", { query: search.value, passphrase: pass });
+        fill(results, h("div", { class: "card" },
+          h("div", { class: "card-head" }, icon("search"), h("h2", {}, `${hits.length} match${hits.length === 1 ? "" : "es"}`), locked ? h("span", { class: "faint" }, `· ${locked} encrypted recording(s) skipped`) : null),
+          hits.length ? h("table", {}, h("tbody", {}, hits.map((x) => h("tr", { class: "clickable", onclick: () => this.play(x.file, x.time) },
+            h("td", { class: "faint" }, baseName(x.file)), h("td", { class: "num faint" }, clock(x.time)), h("td", { class: "mono" }, x.line)))))
+            : h("div", { class: "empty" }, "No matches.")));
+      } catch (e) { vaultPass = null; toast(e.message, "bad"); }
+    };
+    search.addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+    // Group by the date in the file name: NAME-YYYYMMDD-HHMMSS.tcast
+    const groups = new Map();
+    for (const r of v.recordings) {
+      const m = r.name.match(/^(.*)-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\./);
+      const date = m ? new Date(+m[2], +m[3] - 1, +m[4], +m[5], +m[6], +m[7]) : null;
+      const key = date ? date.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" }) : "Other";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push({ ...r, conn: m ? m[1] : r.name, date });
     }
-  }
-  addTab({ kind: "security", title: `Security · ${name}`, conn: name, el });
-  run();
-}
+    const sorted = [...groups.entries()].sort((a, b) => ((b[1][0].date || 0) - (a[1][0].date || 0)));
+    fill(page,
+      v.exists
+        ? h("div", { class: "alert ok" }, icon("shield"), h("div", {}, h("b", {}, "Encrypted. "), `New recordings are sealed with your vault (created ${v.created}). Recording needs no passphrase; replaying and searching do.`))
+        : h("div", { class: "alert warn" }, icon("shield"), h("div", { style: "flex:1" }, "Recordings are stored unencrypted."), h("button", { class: "small", onclick: () => this.initVault() }, "Create encrypted vault")),
+      h("div", { class: "row nowrap", style: "margin-bottom:6px" }, h("label", { class: "search", style: "flex:1; margin:0" }, icon("search"), search), h("button", { onclick: doSearch }, "Search")),
+      results,
+      v.recordings.length ? sorted.map(([day, items]) => [
+        h("h3", {}, day),
+        h("div", { class: "card", style: "padding:6px" }, items.sort((a, b) => (b.date || 0) - (a.date || 0)).map((r) => h("div", { class: "rec-item", onclick: () => this.play(r.path, 0) },
+          h("div", { class: "ic" }, icon("terminal")),
+          h("div", { style: "flex:1; min-width:0" }, h("div", { class: "t" }, r.conn), h("div", { class: "d" }, (r.date ? r.date.toLocaleTimeString([], { timeStyle: "short" }) + " · " : "") + bytes(r.size))),
+          r.encrypted ? h("span", { class: "badge ok" }, "encrypted") : h("span", { class: "badge warn" }, "plain"),
+          h("button", { class: "ghost icon", title: "Play" }, icon("play"))))),
+      ]) : h("div", { class: "card empty" }, "No recordings yet. Press Record in a terminal's toolbar."));
+  },
+  async initVault() {
+    const p = await askText({ title: "Create vault", label: "Choose a passphrase (8+ characters). It cannot be recovered.", secret: true });
+    if (!p) return;
+    const again = await askText({ title: "Create vault", label: "Repeat the passphrase", secret: true });
+    if (again !== p) { toast("The passphrases do not match.", "bad"); return; }
+    try { await call("vault_init", { passphrase: p }); vaultPass = p; toast("Vault created: new recordings are encrypted.", "ok"); } catch (e) { toast(e.message, "bad"); }
+    this.show();
+  },
+  async play(path, from) {
+    let cast;
+    try { cast = await call("recording_load", { path, passphrase: null }); }
+    catch (e) {
+      if (!/encrypted/.test(e.message)) { toast(e.message, "bad"); return; }
+      const pass = await getVaultPass();
+      if (!pass) return;
+      try { cast = await call("recording_load", { path, passphrase: pass }); } catch (e2) { vaultPass = null; toast(e2.message, "bad"); return; }
+    }
+    this.player(baseName(path), cast, from);
+  },
+  player(title, cast, from) {
+    this.stopPlayer();
+    const v = view("logs");
+    head([icon("scroll", "lg"), h("button", { class: "link", onclick: () => this.show() }, "Logs"), h("span", { class: "faint" }, "›"), title],
+      [h("button", { class: "ghost", onclick: () => this.show() }, "Back to list")]);
+    const total = cast.events.length ? cast.events[cast.events.length - 1][0] : 0;
+    const host = h("div", { class: "term-host" });
+    const playBtn = h("button", { class: "round", title: "Play / pause" }, icon("pause"));
+    const range = h("input", { type: "range", min: "0", max: String(Math.max(total, 0.1)), step: "0.1", value: "0" });
+    const time = h("span", { class: "time" }, `0:00 / ${clock(total)}`);
+    let speed = 1, skipIdle = true, i = 0, t = 0, playing = true;
+    const seg = h("div", { class: "seg" }, [1, 2, 4, 8].map((s) => h("button", { class: s === speed ? "on" : "", onclick: (e) => { speed = s; for (const b of seg.children) b.classList.toggle("on", b === e.currentTarget); } }, s + "×")));
+    const skip = h("label", { class: "switch hint" }, h("input", { type: "checkbox", checked: true, onchange: (e) => { skipIdle = e.target.checked; } }), "Skip idle");
+    fill(v, h("div", { class: "player" }, h("div", { class: "term-wrap" }, host), h("div", { class: "player-bar" }, playBtn, time, range, seg, skip)));
+    const xt = new Terminal({ cols: cast.width, rows: cast.height, theme: termTheme(), fontFamily: monoFont(), fontSize: fontSize(), disableStdin: true });
+    player.term = xt;
+    xt.open(host);
+    const show = () => { range.value = String(t); time.textContent = `${clock(t)} / ${clock(total)}`; };
+    const seek = (to) => {
+      clearTimeout(player.timer);
+      xt.reset();
+      i = 0;
+      while (i < cast.events.length && cast.events[i][0] <= to) xt.write(cast.events[i++][1]);
+      t = to;
+      show();
+      if (playing) step();
+    };
+    const step = () => {
+      if (i >= cast.events.length) { playing = false; fill(playBtn, icon("play")); t = total; show(); return; }
+      xt.write(cast.events[i][1]);
+      t = cast.events[i][0];
+      show();
+      const next = cast.events[i + 1];
+      let wait = next ? next[0] - cast.events[i][0] : 0;
+      if (skipIdle) wait = Math.min(wait, 1);
+      i++;
+      player.timer = setTimeout(step, (wait / speed) * 1000);
+    };
+    playBtn.addEventListener("click", () => {
+      playing = !playing;
+      fill(playBtn, icon(playing ? "pause" : "play"));
+      if (playing) { if (i >= cast.events.length) seek(0); else step(); } else clearTimeout(player.timer);
+    });
+    range.addEventListener("input", () => seek(Number(range.value)));
+    seek(from || 0);
+  },
+};
 
-// ---------- network ----------
+// ---------- keys ----------
 
-function openNet(name) {
-  const page = h("div", { class: "page" });
-  const el = h("div", {}, page);
-  const fmt = (v, unit, d = 1) => (v === null || v === undefined ? "—" : v.toFixed(d) + " " + unit);
-  const pingTxt = (p) => (p ? `${p.loss_percent.toFixed(0)}% loss · ${fmt(p.avg_ms, "ms")}` : "—");
-  function table(history) {
-    if (!history.length) return h("div", { class: "empty" }, "No results yet.");
-    return h("table", {},
-      h("thead", {}, h("tr", {}, ...["Time", "SSH RTT", "Jitter", "Download", "Upload", "Ping here→server", "Ping server→internet"].map((x) => h("th", {}, x)))),
-      h("tbody", {}, history.slice(0, 50).map((r) => h("tr", {},
-        h("td", { class: "hint" }, new Date(r.time).toLocaleString()),
-        h("td", {}, fmt(r.ssh_rtt_ms, "ms")), h("td", {}, fmt(r.jitter_ms, "ms")),
-        h("td", {}, fmt(r.down_mbps, "Mbit/s")), h("td", {}, fmt(r.up_mbps, "Mbit/s")),
-        h("td", {}, pingTxt(r.local_ping)), h("td", {}, pingTxt(r.remote_ping))))));
-  }
-  async function show() {
-    let history = [];
-    try { history = await call("net_history", { name }); } catch (_) {}
-    fill(page, 
-      h("div", { class: "row" }, h("h2", {}, `Network · ${name}`), h("span", { class: "spacer" }), h("button", { class: "primary", onclick: run }, "Run check")),
-      h("div", { class: "sub" }, "Measures SSH round trip, throughput over SSH (4 MiB each way) and packet loss. Results are kept for 7 days; each run is compared with the median of the last 24 hours. Schedule checks with `termirustin net watch`."),
-      h("h3", {}, "History"), table(history));
-  }
-  async function run() {
-    page.querySelector("button.primary").disabled = true;
-    status(`Checking the network path to ${name}…`);
-    try {
-      const v = await call("net_check", { name });
-      const worse = v.comparisons.filter((c) => c.degraded);
-      fill(page, 
-        h("div", { class: "row" }, h("h2", {}, `Network · ${name}`), h("span", { class: "spacer" }), h("button", { class: "primary", onclick: run }, "Run again")),
-        worse.length ? h("div", { class: "alert warn" }, "⚠ Worse than the 24-hour median: " + worse.map((c) => `${c.metric} (${c.value.toFixed(1)} vs ${c.median_24h.toFixed(1)})`).join(", "))
-                     : h("div", { class: "alert ok" }, "✓ In line with the last 24 hours."),
-        v.result.errors && v.result.errors.length ? h("div", { class: "alert bad" }, v.result.errors.join("\n")) : null,
-        h("div", { class: "cards" },
-          ...[["SSH round trip", fmt(v.result.ssh_rtt_ms, "ms"), "jitter " + fmt(v.result.jitter_ms, "ms")],
-              ["Download", fmt(v.result.down_mbps, "Mbit/s"), "server → here"],
-              ["Upload", fmt(v.result.up_mbps, "Mbit/s"), "here → server"],
-              ["Here → server", pingTxt(v.result.local_ping), "ICMP ping"],
-              ["Server → internet", pingTxt(v.result.remote_ping), "ping from the server"]].map(([k, val, d]) =>
-            h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v", style: "font-size:18px" }, val), h("div", { class: "d" }, d)))),
-        h("h3", {}, "History"), table(v.history));
-    } catch (e) { toast(e.message, "bad"); show(); }
-    status("");
-  }
-  addTab({ kind: "net", title: `Network · ${name}`, conn: name, el });
-  show();
-}
+sections.keys = {
+  show() {
+    const v = view("keys");
+    head([icon("key", "lg"), "Keys"], [h("button", { class: "primary", onclick: () => this.generate() }, icon("plus"), "Generate New SSH Key")]);
+    const page = h("div", { class: "page narrow" });
+    fill(v, page);
+    call("keys_list").then((keys) => {
+      fill(page,
+        h("div", { class: "sub muted", style: "margin-bottom:12px" }, "Keys in ~/.ssh. Private keys never leave this computer; installing a key copies only its public half to the server."),
+        h("div", { class: "card" }, keys.length ? keys.map((k) => h("div", { class: "key-row" },
+          h("div", { class: "ic" }, icon("key", "lg")),
+          h("div", { class: "meta" },
+            h("div", { class: "t" }, k.name, h("span", { class: "badge info" }, k.algorithm), k.has_private ? null : h("span", { class: "badge warn", title: "Only the public key is here" }, "public only")),
+            h("div", { class: "fp", title: k.fingerprint }, k.fingerprint),
+            h("div", { class: "faint", style: "font-size:12px" }, [k.comment, k.used_by.length ? "used by " + k.used_by.join(", ") : null].filter(Boolean).join(" · "))),
+          h("button", { class: "small", title: "Copy the public key", onclick: async () => { try { await clipboard.writeText(await call("key_public", { path: k.path })); toast("Public key copied.", "ok"); } catch (e) { toast(e.message, "bad"); } } }, icon("copy"), "Copy public key"),
+          k.has_private ? h("button", { class: "small", onclick: () => this.install(k) }, icon("upload"), "Install on…") : null))
+          : h("div", { class: "empty" }, "No keys in ~/.ssh yet.")));
+    }, (e) => fill(page, h("div", { class: "alert bad" }, e.message)));
+  },
+  async install(k) {
+    const name = await pick({ title: `Install ${k.name} on…`, items: state.conns.map((c) => ({ label: c.name, second: c.destination, value: c.name })) });
+    if (!name) return;
+    await installKey(conn(name), k.path);
+    this.show();
+  },
+  generate() {
+    const name = h("input", { value: "id_ed25519_" + new Date().toISOString().slice(0, 10).replace(/-/g, ""), spellcheck: "false" });
+    const comment = h("input", { placeholder: "you@laptop (optional)" });
+    modal({
+      title: "Generate New SSH Key",
+      body: h("div", { class: "form" },
+        h("label", {}, "Key type"), h("div", { class: "seg" }, h("button", { class: "on" }, "Ed25519")),
+        h("label", {}, "File name"), name,
+        h("label", {}, "Comment"), comment,
+        h("div", { class: "hint full" }, "Saved in ~/.ssh, readable only by you. Ed25519 is short, fast and supported by every current OpenSSH server.")),
+      buttons: [{ label: "Cancel" }, { label: "Generate Key", class: "primary", action: async () => {
+        const path = await call("key_generate", { name: name.value, comment: comment.value || null });
+        toast(`Created ${path}`, "ok");
+        this.show();
+      } }],
+    });
+  },
+};
 
-// ---------- tools: snippets ----------
+// ---------- snippets ----------
 
-function openTool(kind) {
-  const existing = state.tabs.find((t) => t.kind === kind);
-  if (existing) { activate(existing.id); if (existing.reload) existing.reload(); return; }
-  ({ snippets: openSnippets, recordings: openRecordings, agents: openAgents, sync: openSync })[kind]();
-}
-
-function openSnippets() {
-  const page = h("div", { class: "page" });
-  const el = h("div", {}, page);
-  async function load() {
-    let list = [];
-    try { list = await call("snippets_list"); } catch (e) { toast(e.message, "bad"); }
-    fill(page, 
-      h("div", { class: "row" }, h("h2", {}, "Snippets"), h("span", { class: "spacer" }), h("button", { class: "primary", onclick: () => edit(null) }, "+ New snippet")),
-      h("div", { class: "sub" }, `Saved commands. {{placeholders}} are asked for when you insert one (${MOD}S in a terminal).`),
-      list.length ? h("table", {}, h("tbody", {}, list.map((s) => h("tr", {},
-        h("td", {}, h("b", {}, s.name), s.description ? h("div", { class: "hint" }, s.description) : null),
-        h("td", { class: "mono" }, s.command),
-        h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" },
-          h("button", { class: "small", onclick: () => insert(s) }, "Insert in terminal"),
-          h("button", { class: "small", onclick: () => edit(s) }, "Edit"),
-          h("button", { class: "small danger", onclick: async () => { await call("snippet_delete", { name: s.name }); load(); } }, "Delete")))))))
-        : h("div", { class: "empty" }, "No snippets yet."));
-  }
-  async function insert(s) {
-    const t = state.tabs.filter((x) => x.kind === "term" && !x.ended).pop();
+sections.snippets = {
+  show() {
+    const v = view("snippets");
+    head([icon("code", "lg"), "Snippets"], [h("button", { class: "primary", onclick: () => this.edit(null) }, icon("plus"), "New snippet")]);
+    const page = h("div", { class: "page narrow" });
+    fill(v, page);
+    call("snippets_list").then((list) => {
+      fill(page,
+        h("div", { class: "sub muted", style: "margin-bottom:12px" }, `Saved commands. {{placeholders}} are asked for when you insert one (${MOD}S in a terminal).`),
+        h("div", { class: "card" }, list.length ? h("table", {}, h("tbody", {}, list.map((s) => h("tr", {},
+          h("td", { style: "width:28%" }, h("b", {}, s.name), s.description ? h("div", { class: "faint" }, s.description) : null),
+          h("td", { class: "mono" }, s.command),
+          h("td", { class: "num" }, h("div", { class: "row nowrap", style: "justify-content:flex-end" },
+            h("button", { class: "small", onclick: () => this.insert(s) }, "Insert in terminal"),
+            h("button", { class: "small ghost icon", title: "Edit", onclick: () => this.edit(s) }, icon("edit")),
+            h("button", { class: "small ghost icon danger", title: "Delete", onclick: async () => { await call("snippet_delete", { name: s.name }); this.show(); } }, icon("trash"))))))))
+          : h("div", { class: "empty" }, "No snippets yet.")));
+    }, (e) => fill(page, h("div", { class: "alert bad" }, e.message)));
+  },
+  async insert(s) {
+    const t = activeTerm() && !activeTerm().ended ? activeTerm() : term.tabs.filter((x) => !x.ended).pop();
     if (!t) { toast("Open a terminal first.", "bad"); return; }
-    const names = await call("snippet_placeholders", { command: s.command });
-    const values = [];
-    for (const n of names) {
-      const v = await askText({ title: "Snippet value", label: `Value for {{${n}}}` });
-      if (v === null) return;
-      values.push([n, v]);
-    }
-    await call("term_insert", { id: t.termId, text: await call("snippet_render", { command: s.command, values }) });
-    activate(t.id);
-  }
-  function edit(s) {
+    const text = await fillSnippet(s.command);
+    if (text === null) return;
+    await call("term_insert", { id: t.termId, text });
+    go("terminal");
+    activateTab(t.id);
+  },
+  edit(s) {
     const name = h("input", { value: s ? s.name : "", placeholder: "restart-web" });
     const command = h("textarea", { rows: "3", style: "font-family:var(--mono)" });
     command.value = s ? s.command : "";
@@ -1060,205 +1848,151 @@ function openSnippets() {
       buttons: [{ label: "Cancel" }, { label: "Save", class: "primary", action: async () => {
         if (s && s.name !== name.value.trim()) await call("snippet_delete", { name: s.name });
         await call("snippet_save", { snippet: { name: name.value.trim(), command: command.value.trim(), description: desc.value.trim() || null, tags: [] } });
-        load();
+        this.show();
       } }],
     });
-  }
-  const tab = addTab({ kind: "snippets", title: "Snippets", el });
-  tab.reload = load;
-  load();
-}
+  },
+};
 
-// ---------- tools: recordings ----------
+// ---------- AI agents ----------
 
-let vaultPass = null;
-async function getVaultPass() {
-  if (vaultPass) return vaultPass;
-  const p = await askText({ title: "Recording vault", label: "Passphrase of the recording vault", secret: true });
-  if (p) vaultPass = p;
-  return p;
-}
+sections.agents = {
+  show() {
+    const v = view("agents");
+    head([icon("bot", "lg"), "AI Agents"], [h("button", { class: "ghost", onclick: () => this.show() }, icon("refresh"), "Refresh")]);
+    const page = h("div", { class: "page narrow" });
+    fill(v, page);
+    call("agents_overview").then((d) => {
+      const set = async (name, approved) => { try { await call("agent_set", { name, approved }); this.show(); } catch (e) { toast(e.message, "bad"); } };
+      fill(page,
+        h("div", { class: "card" },
+          h("div", { class: "card-head" }, icon("link"), h("h2", {}, "Agent Bridge")),
+          h("div", { class: "muted", style: "margin-bottom:10px" }, "Agents such as Claude Code reach your servers through the bridge. While this window is open, their commands run in a terminal tab labelled with the agent's name, so you see everything they do."),
+          h("pre", { class: "out" }, "claude mcp add termirustin -- termirustin agent serve\n# without run_command:\nclaude mcp add termirustin -- termirustin agent serve --read-only")),
+        h("div", { class: "card" },
+          h("div", { class: "card-head" }, icon("bot"), h("h2", {}, "Agents")),
+          d.registry.pending.map((a) => h("div", { class: "task" }, h("div", { class: "ic bad" }, icon("bot")),
+            h("div", { style: "flex:1" }, h("div", { class: "t" }, a.name), h("div", { class: "d" }, "Asked " + a.first_seen)),
+            h("button", { class: "small primary", onclick: () => set(a.name, true) }, "Approve"), h("button", { class: "small", onclick: () => set(a.name, false) }, "Deny"))),
+          d.registry.approved.map((a) => h("div", { class: "task" }, h("div", { class: "ic" }, icon("bot")),
+            h("div", { style: "flex:1" }, h("div", { class: "t" }, a.name), h("div", { class: "d" }, "Approved " + a.approved_at)),
+            h("span", { class: "pill ok" }, "Approved"), h("button", { class: "small danger", onclick: () => set(a.name, false) }, "Revoke"))),
+          !d.registry.pending.length && !d.registry.approved.length ? h("div", { class: "empty" }, "No agent has asked yet.") : null),
+        h("div", { class: "card" },
+          h("div", { class: "card-head" }, icon("server"), h("h2", {}, "Servers agents may use")),
+          d.allowed.length ? h("div", { class: "row" }, d.allowed.map((n) => h("span", { class: "chip" }, n))) : h("div", { class: "faint" }, "None. Turn it on per connection under its Settings.")),
+        h("div", { class: "card" },
+          h("div", { class: "card-head" }, icon("history"), h("h2", {}, "Activity")),
+          d.log.length ? h("table", {}, h("thead", {}, h("tr", {}, ...["Time", "Agent", "Tool", "Server", "Arguments", "Outcome"].map((x) => h("th", {}, x)))),
+            h("tbody", {}, d.log.map((e) => h("tr", {},
+              h("td", { class: "faint", style: "white-space:nowrap" }, e.time), h("td", {}, e.agent), h("td", {}, e.tool), h("td", {}, e.connection || ""),
+              h("td", { class: "mono" }, e.arguments && e.arguments.command ? e.arguments.command : JSON.stringify(e.arguments || {})),
+              h("td", {}, h("span", { class: "badge " + (e.outcome.startsWith("ok") ? "ok" : "bad") }, e.outcome))))))
+            : h("div", { class: "empty" }, "No agent activity yet.")));
+    }, (e) => fill(page, h("div", { class: "alert bad" }, e.message)));
+  },
+};
 
-function openRecordings() {
-  const page = h("div", { class: "page" });
-  const el = h("div", {}, page);
-  async function load() {
-    let v;
-    try { v = await call("recordings"); } catch (e) { fill(page, h("div", { class: "alert bad" }, e.message)); return; }
-    const search = h("input", { placeholder: "Search the text of all recordings…", style: "flex:1" });
-    const results = h("div");
-    const doSearch = async () => {
-      if (!search.value.trim()) return;
-      const needPass = v.recordings.some((r) => r.encrypted);
-      const pass = needPass ? await getVaultPass() : null;
-      try {
-        const [hits, locked] = await call("recordings_search", { query: search.value, passphrase: pass });
-        fill(results, 
-          locked ? h("div", { class: "hint" }, `${locked} encrypted recording(s) skipped.`) : null,
-          hits.length ? h("table", {}, h("tbody", {}, hits.map((x) => h("tr", { class: "clickable", onclick: () => play(x.file, x.time) },
-            h("td", { class: "hint" }, x.file.split(/[\\/]/).pop()), h("td", { class: "num hint" }, x.time.toFixed(1) + " s"), h("td", { class: "mono" }, x.line)))))
-            : h("div", { class: "empty" }, "No matches."));
-      } catch (e) { vaultPass = null; toast(e.message, "bad"); }
+// ---------- sync ----------
+
+sections.sync = {
+  show() {
+    const v = view("sync");
+    head([icon("cloud", "lg"), "Sync"]);
+    const folder = h("input", { placeholder: "A folder synced between your devices (Dropbox, iCloud Drive, Syncthing…)", style: "flex:1", value: localStorage.getItem("trs.syncFolder") || "" });
+    folder.addEventListener("change", () => localStorage.setItem("trs.syncFolder", folder.value));
+    const keys = h("input", { type: "checkbox", checked: true });
+    const out = h("div");
+    const pass = () => askText({ title: "Sync passphrase", label: "The same passphrase on every device. It cannot be recovered.", secret: true });
+    const need = () => { if (!folder.value) { toast("Choose a folder first.", "bad"); return false; } localStorage.setItem("trs.syncFolder", folder.value); return true; };
+    fill(v, h("div", { class: "page narrow" },
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("cloud"), h("h2", {}, "Encrypted sync")),
+        h("div", { class: "muted", style: "margin-bottom:14px" }, "Connections, snippets and (optionally) the private keys they use, in one file encrypted with your passphrase (Argon2id + XChaCha20-Poly1305). The folder's provider never sees what is inside."),
+        h("div", { class: "row nowrap" }, folder, h("button", { onclick: async () => { const p = await dialog.open({ directory: true, title: "Sync folder" }); if (p) { folder.value = p; localStorage.setItem("trs.syncFolder", p); } } }, "Choose…")),
+        h("div", { style: "margin:14px 0" }, h("label", { class: "switch" }, keys, "Include private keys")),
+        h("div", { class: "row" },
+          h("button", { class: "primary", onclick: async () => {
+            if (!need()) return;
+            const p = await pass(); if (!p) return;
+            try { fill(out, h("div", { class: "alert ok" }, icon("check"), await call("sync_export", { folder: folder.value, passphrase: p, includeKeys: keys.checked }))); } catch (e) { toast(e.message, "bad"); }
+          } }, icon("upload"), "Export from this device"),
+          h("button", { onclick: async () => {
+            if (!need()) return;
+            const p = await pass(); if (!p) return;
+            try { fill(out, h("div", { class: "alert ok", style: "white-space:pre-wrap" }, icon("check"), await call("sync_import", { folder: folder.value, passphrase: p }))); await loadConnections(); } catch (e) { toast(e.message, "bad"); }
+          } }, icon("download"), "Import into this device")),
+        h("div", { style: "margin-top:12px" }, out),
+        h("div", { class: "hint" }, "Import replaces entries with the same name and keeps the others. Existing local keys are never overwritten."))));
+  },
+};
+
+// ---------- settings ----------
+
+sections.settings = {
+  show() {
+    const v = view("settings");
+    head([icon("gear", "lg"), "Settings"]);
+    const seg = (options, current, onPick) => {
+      const el = h("div", { class: "seg" }, options.map(([value, label]) => h("button", { class: value === current ? "on" : "", onclick: () => { onPick(value); for (const b of el.children) b.classList.toggle("on", b.textContent === label); } }, label)));
+      return el;
     };
-    search.addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
-    fill(page, 
-      h("div", { class: "row" }, h("h2", {}, "Recordings"), h("span", { class: "spacer" }), h("button", { onclick: load }, "Refresh")),
-      v.exists
-        ? h("div", { class: "alert ok" }, `🔒 Encrypted recordings are on (vault created ${v.created}). Recording needs no passphrase; replaying and searching do.`)
-        : h("div", { class: "alert warn" }, "Recordings are stored unencrypted. ",
-            h("button", { class: "small", onclick: initVault }, "Create an encrypted vault")),
-      h("div", { class: "sub" }, "Record a terminal with ● Record in its toolbar."),
-      h("div", { class: "row" }, search, h("button", { onclick: doSearch }, "Search")),
-      results,
-      h("h3", {}, "All recordings"),
-      v.recordings.length ? h("table", {}, h("tbody", {}, v.recordings.map((r) => h("tr", { class: "clickable", onclick: () => play(r.path, 0) },
-        h("td", {}, r.name), h("td", {}, r.encrypted ? h("span", { class: "badge ok" }, "encrypted") : h("span", { class: "badge warn" }, "plain")), h("td", { class: "num" }, bytes(r.size))))))
-        : h("div", { class: "empty" }, "No recordings yet."));
-  }
-  async function initVault() {
-    const p = await askText({ title: "Create vault", label: "Choose a passphrase (8+ characters). It cannot be recovered.", secret: true });
-    if (!p) return;
-    const again = await askText({ title: "Create vault", label: "Repeat the passphrase", secret: true });
-    if (again !== p) { toast("The passphrases do not match.", "bad"); return; }
-    try { await call("vault_init", { passphrase: p }); vaultPass = p; toast("Vault created: new recordings are encrypted.", "ok"); } catch (e) { toast(e.message, "bad"); }
-    load();
-  }
-  async function play(path, from) {
-    let cast;
-    try { cast = await call("recording_load", { path, passphrase: null }); }
-    catch (e) {
-      if (!/encrypted/.test(e.message)) { toast(e.message, "bad"); return; }
-      const pass = await getVaultPass();
-      if (!pass) return;
-      try { cast = await call("recording_load", { path, passphrase: pass }); } catch (e2) { vaultPass = null; toast(e2.message, "bad"); return; }
-    }
-    openPlayer(path.split(/[\\/]/).pop(), cast, from);
-  }
-  const tab = addTab({ kind: "recordings", title: "Recordings", el });
-  tab.reload = load;
-  load();
-}
-
-function openPlayer(title, cast, from) {
-  const host = h("div", { class: "term-host" });
-  const speedSel = h("select", {}, ...[1, 2, 4, 8].map((s) => h("option", { value: s }, s + "×")));
-  const pos = h("span", { class: "hint" });
-  const toolbar = h("div", { class: "toolbar" }, h("button", { onclick: () => restart() }, "↺ Restart"), speedSel, pos);
-  const el = h("div", {}, toolbar, h("div", { class: "term-wrap" }, host));
-  const term = new Terminal({ cols: cast.width, rows: cast.height, theme: termTheme, fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"), fontSize: 13, disableStdin: true });
-  let timer = null;
-  let i = 0;
-  const restart = () => {
-    clearTimeout(timer);
-    term.reset();
-    i = 0;
-    // Jump straight to `from` (a search hit), then play on.
-    while (i < cast.events.length && cast.events[i][0] < from) term.write(cast.events[i++][1]);
-    step();
-  };
-  const step = () => {
-    if (i >= cast.events.length) { pos.textContent = "finished"; return; }
-    term.write(cast.events[i][1]);
-    pos.textContent = `${cast.events[i][0].toFixed(1)} s`;
-    const next = cast.events[i + 1];
-    const wait = next ? Math.min(2, next[0] - cast.events[i][0]) / Number(speedSel.value) : 0;
-    i++;
-    timer = setTimeout(step, wait * 1000);
-  };
-  const tab = addTab({ kind: "player", title: `▶ ${title}`, el });
-  term.open(host);
-  tab.dispose = () => { clearTimeout(timer); term.dispose(); };
-  restart();
-}
-
-// ---------- tools: agents ----------
-
-function openAgents() {
-  const page = h("div", { class: "page" });
-  const el = h("div", {}, page);
-  async function load() {
-    let v;
-    try { v = await call("agents_overview"); } catch (e) { fill(page, h("div", { class: "alert bad" }, e.message)); return; }
-    const set = async (name, approved) => { try { await call("agent_set", { name, approved }); load(); } catch (e) { toast(e.message, "bad"); } };
-    fill(page, 
-      h("div", { class: "row" }, h("h2", {}, "AI agents"), h("span", { class: "spacer" }), h("button", { onclick: load }, "Refresh")),
-      h("div", { class: "sub" }, "Agents such as Claude Code reach your servers through the Agent Bridge. While this window is open, their commands run in a tab labelled with the agent's name, so you see what they do."),
-      h("pre", { class: "out" }, "claude mcp add termirustin -- termirustin agent serve\n# without run_command:\nclaude mcp add termirustin -- termirustin agent serve --read-only"),
-      h("h3", {}, "Waiting for approval"),
-      v.registry.pending.length ? h("table", {}, h("tbody", {}, v.registry.pending.map((a) => h("tr", {},
-        h("td", {}, h("b", {}, a.name)), h("td", { class: "hint" }, "asked " + a.first_seen),
-        h("td", {}, h("button", { class: "small primary", onclick: () => set(a.name, true) }, "Approve"), " ", h("button", { class: "small", onclick: () => set(a.name, false) }, "Deny"))))))
-        : h("div", { class: "empty" }, "No agent is waiting."),
-      h("h3", {}, "Approved agents"),
-      v.registry.approved.length ? h("table", {}, h("tbody", {}, v.registry.approved.map((a) => h("tr", {},
-        h("td", {}, h("b", {}, a.name)), h("td", { class: "hint" }, "since " + a.approved_at),
-        h("td", {}, h("button", { class: "small danger", onclick: () => set(a.name, false) }, "Revoke"))))))
-        : h("div", { class: "empty" }, "None."),
-      h("h3", {}, "Servers agents may use"),
-      h("div", {}, v.allowed.length ? v.allowed.join(", ") : h("span", { class: "hint" }, "None. Turn it on per connection under Settings on its page.")),
-      h("h3", {}, "Activity (latest first)"),
-      v.log.length ? h("table", {}, h("thead", {}, h("tr", {}, ...["Time", "Agent", "Tool", "Server", "Arguments", "Outcome"].map((x) => h("th", {}, x)))),
-        h("tbody", {}, v.log.map((e) => h("tr", {},
-          h("td", { class: "hint" }, e.time), h("td", {}, e.agent), h("td", {}, e.tool), h("td", {}, e.connection || ""),
-          h("td", { class: "mono" }, e.arguments && e.arguments.command ? e.arguments.command : JSON.stringify(e.arguments || {})),
-          h("td", {}, h("span", { class: "badge " + (e.outcome.startsWith("ok") ? "ok" : "bad") }, e.outcome))))))
-        : h("div", { class: "empty" }, "No agent activity yet."));
-  }
-  const tab = addTab({ kind: "agents", title: "AI agents", el });
-  tab.reload = load;
-  load();
-}
-
-// ---------- tools: sync ----------
-
-function openSync() {
-  const folder = h("input", { placeholder: "A folder synced between your devices (Dropbox, iCloud Drive, Syncthing…)", style: "flex:1" });
-  const keys = h("input", { type: "checkbox", checked: true });
-  const out = h("div");
-  const pass = async (confirmNew) => {
-    const p = await askText({ title: "Sync passphrase", label: "The same passphrase on every device. It cannot be recovered.", secret: true });
-    if (!p || !confirmNew) return p;
-    return p;
-  };
-  const page = h("div", { class: "page" },
-    h("h2", {}, "Encrypted sync"),
-    h("div", { class: "sub" }, "Connections, snippets and (optionally) the private keys they use, in one file encrypted with your passphrase (Argon2id + XChaCha20-Poly1305). The folder's provider never sees what is inside."),
-    h("div", { class: "row" }, folder, h("button", { onclick: async () => { const p = await dialog.open({ directory: true, title: "Sync folder" }); if (p) folder.value = p; } }, "Choose folder…")),
-    h("label", { class: "switch", style: "margin:10px 0" }, keys, "Include private keys"),
-    h("div", { class: "row" },
-      h("button", { class: "primary", onclick: async () => {
-        if (!folder.value) { toast("Choose a folder first.", "bad"); return; }
-        const p = await pass(true); if (!p) return;
-        try { fill(out, h("div", { class: "alert ok" }, await call("sync_export", { folder: folder.value, passphrase: p, includeKeys: keys.checked }))); } catch (e) { toast(e.message, "bad"); }
-      } }, "Export from this device"),
-      h("button", { onclick: async () => {
-        if (!folder.value) { toast("Choose a folder first.", "bad"); return; }
-        const p = await pass(false); if (!p) return;
-        try { fill(out, h("div", { class: "alert ok", style: "white-space:pre-wrap" }, await call("sync_import", { folder: folder.value, passphrase: p }))); await loadConnections(); } catch (e) { toast(e.message, "bad"); }
-      } }, "Import into this device")),
-    out,
-    h("p", { class: "hint" }, "Import replaces entries with the same name and keeps the others. Existing local keys are never overwritten."));
-  addTab({ kind: "sync", title: "Sync", el: h("div", {}, page) });
-}
+    const version = h("span", { class: "v" }, "…");
+    if (T.app && T.app.getVersion) T.app.getVersion().then((x) => { version.textContent = x; }, () => { version.textContent = "—"; });
+    fill(v, h("div", { class: "page narrow" },
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("sun"), h("h2", {}, "Appearance")),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Theme"), h("span", { class: "spacer" }),
+          seg([["system", "System"], ["light", "Light"], ["dark", "Dark"]], theme.get(), (x) => theme.set(x))),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Terminal font size"), h("span", { class: "spacer" }),
+          seg([11, 12, 13, 14, 15, 16].map((n) => [n, String(n)]), fontSize(), (n) => {
+            localStorage.setItem("trs.fontSize", String(n));
+            for (const t of terms()) { t.term.options.fontSize = n; try { t.fit.fit(); } catch (_) {} }
+          }))),
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("terminal"), h("h2", {}, "Keyboard")),
+        h("div", { class: "grid2" },
+          [["New terminal", isMac ? "⌘T" : "Ctrl+Shift+T"], ["Close tab", isMac ? "⌘W" : "Ctrl+Shift+W"], ["Switch tab", isMac ? "⌘1…9" : "Ctrl+1…9"],
+           ["History", MOD + "J"], ["Snippets", MOD + "S"], ["AI command", MOD + "K"], ["AI assistant", MOD + "L"], ["Copy / Paste", `${MOD}C / ${MOD}V`]]
+            .map(([k, x]) => h("div", { class: "kv-row" }, h("span", { class: "k" }, k), h("span", { class: "v" }, h("kbd", {}, x)))))),
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "AI")),
+        h("div", { class: "muted" }, "TermiRustin uses your own Claude API access: run `ant auth login`, or set ANTHROPIC_API_KEY before starting the app. TERMIRUSTIN_AI_MODEL picks another model.")),
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("server"), h("h2", {}, "About")),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Version"), version),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Command-line tool"), h("span", { class: "v mono" }, "termirustin")),
+        h("div", { class: "hint", style: "margin-top:8px" }, "The app and the command-line tool share connections, keys, snippets, history, recordings and agent approvals."))));
+  },
+};
 
 // ---------- start ----------
 
-$("#search").addEventListener("input", renderSidebar);
+buildNav();
+for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
+buildTerminalView();
+theme.apply();
+$("#search").addEventListener("input", renderList);
 $("#btn-add").addEventListener("click", () => editConnection(null));
 $("#btn-import").addEventListener("click", importSsh);
-for (const b of document.querySelectorAll("[data-tool]")) b.addEventListener("click", () => openTool(b.dataset.tool));
 document.addEventListener("keydown", (e) => {
   const mod = isMac ? e.metaKey : e.ctrlKey;
   if (!mod || $("#modal-root").children.length) return;
+  const k = e.key.toLowerCase();
   if (/^[1-9]$/.test(e.key) && !e.shiftKey) {
-    const t = state.tabs[Number(e.key) - 1];
-    if (t) { e.preventDefault(); activate(t.id); }
-  } else if (e.key.toLowerCase() === "t" && e.shiftKey && !isMac || (isMac && e.key === "t" && !e.shiftKey)) {
+    const t = term.tabs[Number(e.key) - 1];
+    if (t) { e.preventDefault(); go("terminal"); activateTab(t.id); }
+  } else if (k === "t" && (isMac ? !e.shiftKey : e.shiftKey)) {
     if (state.selected) { e.preventDefault(); openTerminal(state.selected); }
-  } else if (e.key.toLowerCase() === "w" && (e.shiftKey || isMac)) {
-    e.preventDefault(); closeTab(state.active);
+  } else if (k === "w" && (isMac || e.shiftKey) && state.section === "terminal" && term.active) {
+    e.preventDefault(); closeTab(term.active);
+  } else if (k === "l" && (isMac || e.shiftKey) && state.section === "terminal") {
+    e.preventDefault(); toggleAi();
+  } else if (k === "f" && !e.shiftKey && WITH_LIST.has(state.section)) {
+    e.preventDefault(); $("#search").focus();
   }
 }, true);
 
-addTab({ kind: "home", title: "Home", el: home.el });
-loadConnections();
+go("connections");
+loadConnections().then(syncConnected);
+setInterval(syncConnected, 10000);

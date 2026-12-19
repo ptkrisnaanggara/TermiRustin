@@ -74,27 +74,36 @@ termirustin key install web      # pindah dari password ke key
 ## Aplikasi desktop
 
 Aplikasi desktop memakai koneksi, key, snippet, riwayat, rekaman, dan izin agen yang sama
-dengan CLI, jadi keduanya bisa dipakai bergantian.
+dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi macOS dengan tiga kolom
+(navigasi, daftar koneksi, detail), tema terang/gelap/ikut sistem.
 
-- **Sidebar**: koneksi dikelompokkan per grup, favorit di atas, pencarian. Klik dua kali untuk
-  membuka terminal. Tambah koneksi lewat form, atau impor `~/.ssh/config`.
-- **Halaman koneksi**: detail, Edit, *Use key login* (buat key, pasang di server, pakai seterusnya),
-  dan sakelar favorit, izin agen AI, serta cek jaringan terjadwal.
-- **Terminal bertab** (xterm.js): warna, `vim`/`htop`, ubah ukuran otomatis, scrollback 10.000 baris,
-  seleksi mouse. Toolbar dan pintasan (`Ctrl+Shift+…` di Linux/Windows, `⌘…` di macOS):
-  `J` riwayat, `S` snippet (dengan isian `{{placeholder}}`), `K` perintah dari AI (dimasukkan ke prompt,
-  tidak dijalankan), `L` jelaskan seleksi/layar, `C`/`V` salin/tempel, dan tombol **Record**.
-  `Ctrl/⌘+1..9` pindah tab, `Ctrl+Shift+T`/`⌘T` tab baru, `Ctrl+Shift+W`/`⌘W` tutup tab.
+- **Navigasi**: Connections, Terminal, Files, Containers; di bagian *More*: Logs, Network Monitor,
+  Security, Keys, Snippets, AI Agents, Sync, Settings.
+- **Daftar koneksi**: kartu per server dengan badge OS, status *Live*, CPU/memori ringkas, Favorites di atas,
+  pencarian (`Ctrl/⌘F`). Tambah koneksi lewat form, atau impor `~/.ssh/config`.
+- **Halaman koneksi**: kartu utama (nama · OS, favorit, Connected/Disconnect), tombol besar Terminal / Files /
+  Containers / Logs, **Real-time Monitor** (cincin CPU, memori, load; grafik CPU dan jaringan; disk),
+  **Server Specs** (OS, kernel, CPU, memori, virtualisasi, uptime), **Monitoring Tasks** (cek jaringan
+  terjadwal), dan pengaturan (*Use key login*, izin agen AI, cek jaringan).
+- **Terminal bertab** (xterm.js): warna, `vim`/`htop`, scrollback 10.000 baris. Toolbar dan pintasan
+  (`Ctrl+Shift+…` di Linux/Windows, `⌘…` di macOS): `J` riwayat, `S` snippet (dengan isian
+  `{{placeholder}}`), `K` perintah dari AI (dimasukkan ke prompt, tidak dijalankan), `L` panel
+  **Terminal AI Assistant** (Diagnose Error, Summarize, Explain, dan tanya perintah), `C`/`V` salin/tempel,
+  **Record**. `Ctrl/⌘+1..9` pindah tab, `Ctrl+Shift+T`/`⌘T` tab baru, `Ctrl+Shift+W`/`⌘W` tutup tab.
 - **Prompt aman**: password dan kode 2FA ditanyakan di dialog dan tidak disimpan; host key yang belum
   dikenal ditampilkan dengan fingerprint dan harus dikonfirmasi.
-- **Files**: dua panel (komputer ini ↔ server) dengan progress, buat folder, hapus, dan edit file teks
-  remote langsung di aplikasi.
-- **Monitor** (grafik CPU, memori, jaringan, disk, kuota trafik), **Docker** (start/stop/restart, log,
-  Compose), **Security audit**, **Network check** dengan riwayat.
-- **Recordings**: buat vault terenkripsi, putar ulang dengan kecepatan 1–8×, cari teks di semua rekaman.
-- **AI agents**: setujui/cabut agen, lihat log aktivitas. Selama aplikasi terbuka, perintah dari agen
+- **Files**: dua panel (komputer ini ↔ server) dengan kolom izin, daftar transfer, *drag & drop* untuk
+  upload, buat folder, hapus, dan edit file teks remote langsung di aplikasi.
+- **Containers** (start/stop/restart, log, Compose) dengan pesan jelas kalau Docker tidak ada atau tanpa izin,
+  **Security** (audit log SSH), **Network Monitor** (grafik 1 jam / 24 jam / 7 hari).
+- **Logs**: rekaman terenkripsi dikelompokkan per tanggal, pemutar dengan play/pause, geser waktu,
+  kecepatan 1–8×, lewati jeda; cari teks di semua rekaman.
+- **Keys**: daftar key di `~/.ssh` dengan jenis dan fingerprint SHA-256, koneksi yang memakainya,
+  salin public key, pasang ke server, dan buat key baru.
+- **AI Agents**: setujui/cabut agen, lihat log aktivitas. Selama aplikasi terbuka, perintah dari agen
   (misalnya Claude Code lewat `termirustin agent serve`) berjalan di tab berlabel nama agen.
 - **Sync**: ekspor/impor bundel terenkripsi ke folder yang disinkronkan antar perangkat.
+- **Settings**: tema, ukuran font terminal, daftar pintasan, status AI, versi.
 
 ## Workspace (terminal)
 

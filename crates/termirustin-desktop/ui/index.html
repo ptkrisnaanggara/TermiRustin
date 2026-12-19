@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,26 +8,36 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <aside id="sidebar">
-    <div class="brand"><span class="logo">&gt;_</span> TermiRustin</div>
-    <input id="search" type="search" placeholder="Search connections…" autocomplete="off" spellcheck="false">
-    <div id="conn-list" class="conn-list"></div>
-    <div class="side-actions">
-      <button id="btn-add" class="primary">+ New connection</button>
-      <button id="btn-import" title="Add hosts from ~/.ssh/config">Import ~/.ssh/config</button>
-    </div>
-    <nav class="side-tools">
-      <button data-tool="snippets">Snippets</button>
-      <button data-tool="recordings">Recordings</button>
-      <button data-tool="agents">AI agents</button>
-      <button data-tool="sync">Sync</button>
+  <div id="app">
+    <!-- Column 1: sections -->
+    <nav id="nav" aria-label="Sections">
+      <div class="brand"><span class="logo">&gt;_</span><span class="brand-name">TermiRustin</span></div>
+      <div id="nav-main" class="nav-group"></div>
+      <button id="nav-more-toggle" class="nav-heading" aria-expanded="true"><span>More</span><i class="chev"></i></button>
+      <div id="nav-more" class="nav-group"></div>
     </nav>
-  </aside>
-  <main>
-    <div id="tabbar" role="tablist"></div>
-    <div id="views"></div>
-    <footer id="statusbar"><span id="status-text"></span><span id="status-right"></span></footer>
-  </main>
+
+    <!-- Column 2: connections -->
+    <section id="list" aria-label="Connections">
+      <header class="list-head">
+        <h1>Connections</h1>
+        <button id="btn-import" class="round ghost" title="Import hosts from ~/.ssh/config" data-icon="download"></button>
+        <button id="btn-add" class="round" title="New connection" data-icon="plus"></button>
+      </header>
+      <label class="search"><i data-icon="search"></i><input id="search" type="search" placeholder="Search connections…" autocomplete="off" spellcheck="false"></label>
+      <div id="conn-list" class="conn-list"></div>
+    </section>
+
+    <!-- Column 3: the selected section -->
+    <main id="main">
+      <header id="main-head">
+        <div id="main-title"></div>
+        <div id="status-text" aria-live="polite"></div>
+        <div id="main-actions"></div>
+      </header>
+      <div id="views"></div>
+    </main>
+  </div>
   <div id="modal-root"></div>
   <div id="toasts"></div>
   <script src="vendor/xterm.js"></script>
