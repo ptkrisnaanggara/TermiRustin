@@ -1,4 +1,4 @@
-//! Lets the Agent Bridge run an agent's commands in a visible workspace tab
+//! Lets the Agent Bridge (`termirustin agent serve`) run an agent's commands in a visible workspace tab
 //! labelled with the agent's name, like a colleague typing in a terminal
 //! next to yours.
 //!
@@ -20,8 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::workspace::AppEvent;
-use termirustin_core::crypto;
+use crate::crypto;
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 
@@ -66,7 +65,7 @@ impl Request {
         // space keeps the line out of most shells' history.
         let line = format!(
             " printf '%s_B\\n' {marker}; eval {cmd}; printf '%s_E%d\\n' {marker} $?\n",
-            cmd = termirustin_core::keys::shell_quote(self.command.trim_end())
+            cmd = crate::keys::shell_quote(self.command.trim_end())
         );
         (
             line.replace('\n', "\r").into_bytes(),
@@ -103,7 +102,7 @@ impl Pending {
             .map(|i| start + i + 1)
             .unwrap_or(end_at);
         let body = &text[body_start.min(end_at)..end_at];
-        let output = termirustin_core::recording::strip_ansi(body)
+        let output = crate::recording::strip_ansi(body)
             .replace('\r', "")
             .trim_end_matches('\n')
             .to_string();
@@ -127,7 +126,7 @@ fn find_line(text: &str, marker: &str) -> Option<usize> {
     while let Some(i) = text[from..].find(marker) {
         let at = from + i;
         let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
-        let prefix = termirustin_core::recording::strip_ansi(&text[line_start..at]);
+        let prefix = crate::recording::strip_ansi(&text[line_start..at]);
         if prefix.trim_matches('\r').is_empty() {
             return Some(at);
         }
@@ -180,7 +179,7 @@ pub fn on_closed(pending: &mut Vec<Pending>) {
 
 async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    tx: mpsc::UnboundedSender<AppEvent>,
+    tx: mpsc::UnboundedSender<Request>,
 ) -> Result<()> {
     let (read, mut write) = tokio::io::split(stream);
     let mut line = String::new();
@@ -189,12 +188,12 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
     let wire: WireRequest = serde_json::from_str(&line).context("bad request")?;
     let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(AppEvent::Agent(Request {
+    tx.send(Request {
         agent: wire.agent,
         connection: wire.connection,
         command: wire.command,
         reply: reply_tx,
-    }))
+    })
     .map_err(|_| anyhow::anyhow!("workspace closed"))?;
     let reply = reply_rx.await.unwrap_or_else(|_| Reply {
         error: Some("the workspace closed".into()),
@@ -235,7 +234,7 @@ pub async fn run_in_workspace(req: &WireRequest, timeout: Duration) -> Result<Op
 /// Start listening for the bridge. The listener stops when the returned
 /// guard is dropped. None if another workspace is already listening or the
 /// socket could not be created.
-pub async fn listen(tx: mpsc::UnboundedSender<AppEvent>) -> Option<imp::Guard> {
+pub async fn listen(tx: mpsc::UnboundedSender<Request>) -> Option<imp::Guard> {
     imp::listen(tx).await.ok().flatten()
 }
 
@@ -246,7 +245,7 @@ pub mod imp {
     use tokio::net::{UnixListener, UnixStream};
 
     fn path() -> Result<PathBuf> {
-        Ok(termirustin_core::paths::data_dir()?.join("workspace.sock"))
+        Ok(crate::paths::data_dir()?.join("workspace.sock"))
     }
 
     pub async fn connect() -> Option<UnixStream> {
@@ -265,7 +264,7 @@ pub mod imp {
         }
     }
 
-    pub async fn listen(tx: mpsc::UnboundedSender<AppEvent>) -> Result<Option<Guard>> {
+    pub async fn listen(tx: mpsc::UnboundedSender<Request>) -> Result<Option<Guard>> {
         let path = path()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -315,7 +314,7 @@ pub mod imp {
         }
     }
 
-    pub async fn listen(tx: mpsc::UnboundedSender<AppEvent>) -> Result<Option<Guard>> {
+    pub async fn listen(tx: mpsc::UnboundedSender<Request>) -> Result<Option<Guard>> {
         let name = name();
         // Fails if another workspace already owns the pipe. Remote clients
         // are rejected; the default security descriptor limits access to

@@ -1,0 +1,501 @@
+//! Connections, prompts, terminal tabs and the Agent Bridge link.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use russh::ChannelMsg;
+use serde::Serialize;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{mpsc, oneshot};
+
+use termirustin_core::agent_link::{self, Pending, Request};
+use termirustin_core::recording::{self, Recorder};
+use termirustin_core::snippets::{History, LineCapture};
+use termirustin_core::ssh::{ConnectOptions, Prompter};
+use termirustin_core::{Connection, SshSession, Store, crypto, paths};
+
+pub type R<T> = Result<T, String>;
+
+pub fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+pub enum TermCmd {
+    Data(Vec<u8>),
+    Resize(u16, u16),
+    Close,
+    StartRec(Recorder),
+    StopRec(oneshot::Sender<Option<PathBuf>>),
+    Agent(Vec<u8>, Pending),
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum TermEvent {
+    Data { data: String },
+    Exit { code: Option<u32> },
+}
+
+pub struct Term {
+    pub conn: String,
+    pub agent: Option<String>,
+    tx: mpsc::UnboundedSender<TermCmd>,
+    history: Option<History>,
+    capture: LineCapture,
+    recording: bool,
+    alive: bool,
+}
+
+#[derive(Default)]
+pub struct AppState {
+    pub sessions: tokio::sync::Mutex<HashMap<String, Arc<SshSession>>>,
+    /// Held while connecting, so two views of one server never ask twice.
+    connect_lock: tokio::sync::Mutex<()>,
+    pub terms: Mutex<HashMap<u64, Term>>,
+    next_id: AtomicU64,
+    prompts: Mutex<HashMap<u64, std::sync::mpsc::Sender<Option<String>>>>,
+    /// Agent commands waiting for the UI to open their tab.
+    agent_queue: Mutex<Vec<Request>>,
+    pub monitor_prev:
+        Mutex<HashMap<String, (termirustin_core::monitor::Snapshot, std::time::Instant)>>,
+}
+
+impl AppState {
+    fn id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct PromptRequest {
+    id: u64,
+    kind: &'static str,
+    message: String,
+}
+
+/// Asks questions (passwords, 2FA codes, unknown host keys) in the window.
+struct GuiPrompter {
+    app: AppHandle,
+}
+
+impl GuiPrompter {
+    fn ask(&self, kind: &'static str, message: String) -> Option<String> {
+        let state = self.app.state::<AppState>();
+        let id = state.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.prompts.lock().unwrap().insert(id, tx);
+        let _ = self.app.emit("prompt", PromptRequest { id, kind, message });
+        // The SSH handshake calls this synchronously from async code; let
+        // the runtime move other tasks off this thread while we wait.
+        let answer = tokio::task::block_in_place(|| rx.recv_timeout(Duration::from_secs(300)));
+        state.prompts.lock().unwrap().remove(&id);
+        answer.ok().flatten()
+    }
+}
+
+impl Prompter for GuiPrompter {
+    fn secret(&self, prompt: &str) -> Option<String> {
+        self.ask(
+            "secret",
+            prompt.trim_end().trim_end_matches(':').to_string(),
+        )
+    }
+
+    fn text(&self, prompt: &str) -> Option<String> {
+        self.ask("text", prompt.trim_end().trim_end_matches(':').to_string())
+    }
+
+    fn message(&self, text: &str) {
+        let _ = self.app.emit("notice", text.to_string());
+    }
+
+    fn confirm_host_key(&self, host: &str, port: u16, algorithm: &str, fingerprint: &str) -> bool {
+        let target = if port == 22 {
+            host.to_string()
+        } else {
+            format!("[{host}]:{port}")
+        };
+        self.ask(
+            "hostkey",
+            format!(
+                "The authenticity of host {target} can't be established.\n{algorithm} key fingerprint:\n{fingerprint}\n\nTrust this host and remember its key?"
+            ),
+        )
+        .is_some_and(|a| a == "yes")
+    }
+}
+
+#[tauri::command]
+pub fn answer_prompt(state: State<'_, AppState>, id: u64, value: Option<String>) {
+    if let Some(tx) = state.prompts.lock().unwrap().remove(&id) {
+        let _ = tx.send(value);
+    }
+}
+
+pub fn load_store() -> R<Store> {
+    Store::load_default().map_err(err)
+}
+
+pub fn find(name: &str) -> R<Connection> {
+    load_store()?
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("no saved connection named '{name}'"))
+}
+
+/// The shared connection to a saved server, connecting when needed.
+pub async fn session(app: &AppHandle, name: &str) -> R<Arc<SshSession>> {
+    let state = app.state::<AppState>();
+    if let Some(s) = state.sessions.lock().await.get(name)
+        && !s.is_closed()
+    {
+        return Ok(s.clone());
+    }
+    let _guard = state.connect_lock.lock().await;
+    if let Some(s) = state.sessions.lock().await.get(name)
+        && !s.is_closed()
+    {
+        return Ok(s.clone());
+    }
+    let store = load_store()?;
+    let conn = store
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("no saved connection named '{name}'"))?;
+    let prompter = Arc::new(GuiPrompter { app: app.clone() });
+    let session = Arc::new(
+        SshSession::connect(&conn, &store, &ConnectOptions::default(), prompter)
+            .await
+            .map_err(err)?,
+    );
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(name.to_string(), session.clone());
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn open_terminal(
+    app: AppHandle,
+    name: String,
+    cols: u16,
+    rows: u16,
+    agent: Option<String>,
+    on_event: Channel<TermEvent>,
+) -> R<u64> {
+    let mut s = session(&app, &name).await?;
+    let channel = match s
+        .open_shell("xterm-256color", cols as u32, rows as u32)
+        .await
+    {
+        Ok(c) => c,
+        Err(_) => {
+            // The shared connection went away: reconnect once.
+            app.state::<AppState>().sessions.lock().await.remove(&name);
+            s = session(&app, &name).await?;
+            s.open_shell("xterm-256color", cols as u32, rows as u32)
+                .await
+                .map_err(err)?
+        }
+    };
+    let state = app.state::<AppState>();
+    let id = state.id();
+    let (tx, rx) = mpsc::unbounded_channel();
+    state.terms.lock().unwrap().insert(
+        id,
+        Term {
+            conn: name.clone(),
+            agent: agent.clone(),
+            tx: tx.clone(),
+            history: History::for_connection(&name).ok(),
+            capture: LineCapture::default(),
+            recording: false,
+            alive: true,
+        },
+    );
+    tauri::async_runtime::spawn(pump(app.clone(), id, channel, rx, on_event));
+    // Run agent commands that were waiting for this tab.
+    if let Some(agent) = agent {
+        let waiting: Vec<Request> = {
+            let mut q = state.agent_queue.lock().unwrap();
+            let (mine, rest) = q
+                .drain(..)
+                .partition(|r| r.connection == name && r.agent == agent);
+            *q = rest;
+            mine
+        };
+        for req in waiting {
+            let (bytes, pending) = req.start();
+            let _ = tx.send(TermCmd::Agent(bytes, pending));
+        }
+    }
+    Ok(id)
+}
+
+async fn pump(
+    app: AppHandle,
+    id: u64,
+    mut channel: russh::Channel<russh::client::Msg>,
+    mut rx: mpsc::UnboundedReceiver<TermCmd>,
+    out: Channel<TermEvent>,
+) {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut recorder: Option<Recorder> = None;
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut exit = None;
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => match cmd {
+                Some(TermCmd::Data(d)) => {
+                    if channel.data(&d[..]).await.is_err() {
+                        break;
+                    }
+                }
+                Some(TermCmd::Resize(c, r)) => {
+                    let _ = channel.window_change(c as u32, r as u32, 0, 0).await;
+                    if let Some(rec) = recorder.as_mut() {
+                        let _ = rec.resize(c, r);
+                    }
+                }
+                Some(TermCmd::StartRec(rec)) => recorder = Some(rec),
+                Some(TermCmd::StopRec(reply)) => {
+                    let _ = reply.send(recorder.take().and_then(|r| r.finish().ok()));
+                }
+                Some(TermCmd::Agent(bytes, p)) => {
+                    pending.push(p);
+                    if channel.data(&bytes[..]).await.is_err() {
+                        break;
+                    }
+                }
+                Some(TermCmd::Close) | None => {
+                    let _ = channel.close().await;
+                    break;
+                }
+            },
+            msg = channel.wait() => match msg {
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    if let Some(rec) = recorder.as_mut() && rec.output(&data).is_err() {
+                        recorder = None;
+                    }
+                    agent_link::on_output(&mut pending, &data);
+                    if out.send(TermEvent::Data { data: b64.encode(&data[..]) }).is_err() {
+                        break;
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
+                Some(ChannelMsg::Close) | None => break,
+                _ => {}
+            },
+        }
+    }
+    agent_link::on_closed(&mut pending);
+    if let Some(rec) = recorder {
+        let _ = rec.finish();
+    }
+    let _ = out.send(TermEvent::Exit { code: exit });
+    if let Some(t) = app.state::<AppState>().terms.lock().unwrap().get_mut(&id) {
+        t.alive = false;
+    }
+}
+
+fn with_term<T>(state: &AppState, id: u64, f: impl FnOnce(&mut Term) -> T) -> R<T> {
+    state
+        .terms
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .map(f)
+        .ok_or_else(|| "this terminal is closed".to_string())
+}
+
+#[tauri::command]
+pub fn term_write(state: State<'_, AppState>, id: u64, data: String) -> R<()> {
+    with_term(&state, id, |t| {
+        if let Some(h) = &t.history {
+            for line in t.capture.feed(data.as_bytes()) {
+                let _ = h.push(&line);
+            }
+        }
+        let _ = t.tx.send(TermCmd::Data(data.into_bytes()));
+    })
+}
+
+/// Type text at the prompt without pressing Enter (and without recording
+/// it as history).
+#[tauri::command]
+pub fn term_insert(state: State<'_, AppState>, id: u64, text: String) -> R<()> {
+    with_term(&state, id, |t| {
+        let _ = t.tx.send(TermCmd::Data(text.into_bytes()));
+    })
+}
+
+#[tauri::command]
+pub fn term_resize(state: State<'_, AppState>, id: u64, cols: u16, rows: u16) -> R<()> {
+    with_term(&state, id, |t| {
+        let _ = t.tx.send(TermCmd::Resize(cols.max(2), rows.max(2)));
+    })
+}
+
+#[tauri::command]
+pub fn term_close(state: State<'_, AppState>, id: u64) {
+    if let Some(t) = state.terms.lock().unwrap().remove(&id) {
+        let _ = t.tx.send(TermCmd::Close);
+    }
+}
+
+#[derive(Serialize)]
+pub struct RecordState {
+    recording: bool,
+    message: String,
+}
+
+/// Start or stop recording a terminal. Recordings are encrypted when a
+/// vault exists.
+#[tauri::command]
+pub async fn term_record(
+    state: State<'_, AppState>,
+    id: u64,
+    cols: u16,
+    rows: u16,
+) -> R<RecordState> {
+    let (tx, recording, conn) =
+        with_term(&state, id, |t| (t.tx.clone(), t.recording, t.conn.clone()))?;
+    if recording {
+        let (reply, wait) = oneshot::channel();
+        let _ = tx.send(TermCmd::StopRec(reply));
+        let path = wait.await.ok().flatten();
+        with_term(&state, id, |t| t.recording = false)?;
+        return Ok(RecordState {
+            recording: false,
+            message: match path {
+                Some(p) => format!("Recording saved to {}", p.display()),
+                None => "Recording stopped.".into(),
+            },
+        });
+    }
+    let vault = crypto::Vault::load(&crypto::Vault::default_path().map_err(err)?).map_err(err)?;
+    let public = vault
+        .as_ref()
+        .map(|v| v.public_key())
+        .transpose()
+        .map_err(err)?;
+    let path = recording::new_recording_path(
+        &paths::recordings_dir().map_err(err)?,
+        &conn,
+        public.is_some(),
+    );
+    let rec = Recorder::create(&path, cols, rows, &conn, public.as_ref()).map_err(err)?;
+    let _ = tx.send(TermCmd::StartRec(rec));
+    with_term(&state, id, |t| t.recording = true)?;
+    Ok(RecordState {
+        recording: true,
+        message: format!(
+            "Recording to {}{}",
+            path.display(),
+            if public.is_some() {
+                " (encrypted)"
+            } else {
+                " — not encrypted; create a vault under Recordings to encrypt"
+            }
+        ),
+    })
+}
+
+#[derive(Clone, Serialize)]
+struct AgentOpen {
+    connection: String,
+    agent: String,
+    command: String,
+}
+
+/// Listen for the Agent Bridge (`termirustin agent serve`). Its commands
+/// run in a visible tab labelled with the agent's name.
+pub fn start_agent_link(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let Some(_guard) = agent_link::listen(tx).await else {
+            let _ = app.emit(
+                "notice",
+                "Another TermiRustin workspace is receiving agent commands; agent commands will not appear here.".to_string(),
+            );
+            return;
+        };
+        while let Some(req) = rx.recv().await {
+            on_agent_request(&app, req);
+        }
+    });
+}
+
+fn on_agent_request(app: &AppHandle, req: Request) {
+    match find(&req.connection) {
+        Ok(c) if c.agent_allowed => {}
+        Ok(_) => {
+            let msg = format!("agent access to '{}' is not allowed", req.connection);
+            req.fail(msg);
+            return;
+        }
+        Err(e) => {
+            req.fail(e);
+            return;
+        }
+    }
+    let state = app.state::<AppState>();
+    let existing = state
+        .terms
+        .lock()
+        .unwrap()
+        .values()
+        .find(|t| t.alive && t.conn == req.connection && t.agent.as_deref() == Some(&req.agent))
+        .map(|t| t.tx.clone());
+    let _ = app.emit(
+        "agent-command",
+        AgentOpen {
+            connection: req.connection.clone(),
+            agent: req.agent.clone(),
+            command: req.command.clone(),
+        },
+    );
+    match existing {
+        Some(tx) => {
+            let (bytes, pending) = req.start();
+            let _ = tx.send(TermCmd::Agent(bytes, pending));
+        }
+        None => {
+            let open = AgentOpen {
+                connection: req.connection.clone(),
+                agent: req.agent.clone(),
+                command: req.command.clone(),
+            };
+            state.agent_queue.lock().unwrap().push(req);
+            let _ = app.emit("agent-open", open);
+        }
+    }
+}
+
+/// The window could not open an agent's tab: fail its waiting commands.
+#[tauri::command]
+pub fn agent_open_failed(
+    state: State<'_, AppState>,
+    connection: String,
+    agent: String,
+    error: String,
+) {
+    let failed: Vec<Request> = {
+        let mut q = state.agent_queue.lock().unwrap();
+        let (mine, rest) = q
+            .drain(..)
+            .partition(|r| r.connection == connection && r.agent == agent);
+        *q = rest;
+        mine
+    };
+    for r in failed {
+        r.fail(error.clone());
+    }
+}

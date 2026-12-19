@@ -118,7 +118,7 @@ pub async fn run(store: Store) -> Result<()> {
             }
             Action::Workspace(conn) => {
                 let mut ws = crate::workspace::Workspace::new(app.store.clone());
-                let link = crate::agent_link::listen(ws.sender()).await;
+                let link = crate::workspace::link(ws.sender()).await;
                 let result = ws.run(&mut terminal, vec![conn]).await;
                 drop(link);
                 let _ = terminal.clear();

@@ -40,13 +40,14 @@ pub struct Assistant {
     model: String,
 }
 
+const NO_CREDENTIALS: &str =
+    "no Claude API credentials found: run `ant auth login`, or set ANTHROPIC_API_KEY";
+
 impl Assistant {
     /// Build a client from the environment. The model can be overridden with
     /// `TERMIRUSTIN_AI_MODEL`.
     pub fn from_env() -> Result<Self> {
-        let client = Client::from_env().context(
-            "no Claude API credentials found: run `ant auth login`, or set ANTHROPIC_API_KEY",
-        )?;
+        let client = Client::from_env().context(NO_CREDENTIALS)?;
         let model = std::env::var("TERMIRUSTIN_AI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
         Ok(Self { client, model })
     }
@@ -83,7 +84,21 @@ impl Assistant {
                 .system(system)
                 .add_beta("server-side-fallback-2026-07-01")
                 .fallbacks(BetaFallbacksParam::Default);
-        let message = self.client.beta().messages().create(params).await?;
+        let message = self
+            .client
+            .beta()
+            .messages()
+            .create(params)
+            .await
+            .map_err(|e| {
+                // The client is built lazily: missing credentials surface here.
+                let text = e.to_string();
+                if text.contains("no credential") {
+                    anyhow::anyhow!(NO_CREDENTIALS)
+                } else {
+                    anyhow::Error::new(e)
+                }
+            })?;
 
         match message.stop_reason {
             Some(BetaStopReason::Refusal) => bail!("the model declined this request"),

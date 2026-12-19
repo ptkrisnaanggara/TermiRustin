@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TermiRustin</title>
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand"><span class="logo">&gt;_</span> TermiRustin</div>
+    <input id="search" type="search" placeholder="Search connections…" autocomplete="off" spellcheck="false">
+    <div id="conn-list" class="conn-list"></div>
+    <div class="side-actions">
+      <button id="btn-add" class="primary">+ New connection</button>
+      <button id="btn-import" title="Add hosts from ~/.ssh/config">Import ~/.ssh/config</button>
+    </div>
+    <nav class="side-tools">
+      <button data-tool="snippets">Snippets</button>
+      <button data-tool="recordings">Recordings</button>
+      <button data-tool="agents">AI agents</button>
+      <button data-tool="sync">Sync</button>
+    </nav>
+  </aside>
+  <main>
+    <div id="tabbar" role="tablist"></div>
+    <div id="views"></div>
+    <footer id="statusbar"><span id="status-text"></span><span id="status-right"></span></footer>
+  </main>
+  <div id="modal-root"></div>
+  <div id="toasts"></div>
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/addon-fit.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

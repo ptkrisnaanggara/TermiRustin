@@ -311,6 +311,16 @@ impl SshSession {
             .map_err(|_| anyhow!("command timed out after {}s", limit.as_secs()))?
     }
 
+    /// Run a command and return its stdout; a non-zero exit is an error
+    /// carrying stderr.
+    pub async fn exec_checked(&self, command: &str) -> Result<String> {
+        let out = self.exec(command).await?;
+        if !out.success() {
+            anyhow::bail!("`{command}` failed: {}", out.stderr_str().trim());
+        }
+        Ok(out.stdout_str())
+    }
+
     /// Run a command, feeding `input` to its stdin, and collect its output.
     pub async fn exec_with_input(&self, command: &str, input: &[u8]) -> Result<ExecOutput> {
         let mut channel = self.handle.channel_open_session().await?;

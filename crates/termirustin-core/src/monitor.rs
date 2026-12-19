@@ -220,7 +220,7 @@ fn split_sections(output: &str) -> BTreeMap<String, String> {
 }
 
 /// Rates and percentages derived from two snapshots.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Metrics {
     pub hostname: String,
     /// True when CPU and memory are the container's own numbers.

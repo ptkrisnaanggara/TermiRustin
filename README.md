@@ -1,12 +1,13 @@
 # TermiRustin
 
-SSH workspace untuk terminal, ditulis dengan Rust dan berjalan di Linux, macOS, dan Windows.
+SSH workspace ditulis dengan Rust, berjalan di Linux, macOS, dan Windows, sebagai aplikasi
+desktop (Tauri) maupun di terminal (CLI + TUI).
 Satu program berisi terminal SSH, SFTP, monitoring server live, manajemen Docker,
 audit keamanan SSH, manajemen key, rekaman sesi, asisten AI, dan **Agent Bridge (MCP)**
 agar agen AI seperti Claude Code bisa bekerja di server Anda dengan izin yang jelas.
 
-Terinspirasi dari fitur-fitur SSH client modern seperti Nexus Shell, tapi lintas platform,
-open source, dan berbasis terminal.
+Terinspirasi dari fitur-fitur SSH client modern seperti Nexus Shell, tapi lintas platform
+dan open source.
 
 ## Fitur
 
@@ -46,6 +47,18 @@ cargo build --release   # hasilnya: target/release/termirustin
 
 Butuh Rust 1.94+ dan compiler C (untuk kriptografi `aws-lc`).
 
+### Aplikasi desktop
+
+```bash
+cargo build -p termirustin-desktop --release   # hasilnya: target/release/termirustin-desktop
+```
+
+Di Linux perlu WebKitGTK dan GTK, misalnya di Debian/Ubuntu:
+`sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev`.
+macOS dan Windows memakai webview bawaan sistem (WebView2 di Windows 10/11).
+Untuk installer (`.deb`, `.AppImage`, `.dmg`, `.msi`), pakai Tauri CLI:
+`cargo install tauri-cli && cd crates/termirustin-desktop && cargo tauri build`.
+
 ## Mulai cepat
 
 ```bash
@@ -58,7 +71,32 @@ termirustin audit web            # perlu akses baca log (root / grup adm / syste
 termirustin key install web      # pindah dari password ke key
 ```
 
-## Workspace
+## Aplikasi desktop
+
+Aplikasi desktop memakai koneksi, key, snippet, riwayat, rekaman, dan izin agen yang sama
+dengan CLI, jadi keduanya bisa dipakai bergantian.
+
+- **Sidebar**: koneksi dikelompokkan per grup, favorit di atas, pencarian. Klik dua kali untuk
+  membuka terminal. Tambah koneksi lewat form, atau impor `~/.ssh/config`.
+- **Halaman koneksi**: detail, Edit, *Use key login* (buat key, pasang di server, pakai seterusnya),
+  dan sakelar favorit, izin agen AI, serta cek jaringan terjadwal.
+- **Terminal bertab** (xterm.js): warna, `vim`/`htop`, ubah ukuran otomatis, scrollback 10.000 baris,
+  seleksi mouse. Toolbar dan pintasan (`Ctrl+Shift+…` di Linux/Windows, `⌘…` di macOS):
+  `J` riwayat, `S` snippet (dengan isian `{{placeholder}}`), `K` perintah dari AI (dimasukkan ke prompt,
+  tidak dijalankan), `L` jelaskan seleksi/layar, `C`/`V` salin/tempel, dan tombol **Record**.
+  `Ctrl/⌘+1..9` pindah tab, `Ctrl+Shift+T`/`⌘T` tab baru, `Ctrl+Shift+W`/`⌘W` tutup tab.
+- **Prompt aman**: password dan kode 2FA ditanyakan di dialog dan tidak disimpan; host key yang belum
+  dikenal ditampilkan dengan fingerprint dan harus dikonfirmasi.
+- **Files**: dua panel (komputer ini ↔ server) dengan progress, buat folder, hapus, dan edit file teks
+  remote langsung di aplikasi.
+- **Monitor** (grafik CPU, memori, jaringan, disk, kuota trafik), **Docker** (start/stop/restart, log,
+  Compose), **Security audit**, **Network check** dengan riwayat.
+- **Recordings**: buat vault terenkripsi, putar ulang dengan kecepatan 1–8×, cari teks di semua rekaman.
+- **AI agents**: setujui/cabut agen, lihat log aktivitas. Selama aplikasi terbuka, perintah dari agen
+  (misalnya Claude Code lewat `termirustin agent serve`) berjalan di tab berlabel nama agen.
+- **Sync**: ekspor/impor bundel terenkripsi ke folder yang disinkronkan antar perangkat.
+
+## Workspace (terminal)
 
 `termirustin ws web db` (atau Enter di pengelola koneksi) membuka tab untuk setiap koneksi.
 Tab pada koneksi yang sama memakai satu koneksi SSH bersama. Pintasan memakai Alt, jadi semua
@@ -165,13 +203,17 @@ crates/
                       cek jaringan, kuota, enkripsi (crypto), sinkronisasi
   termirustin/        CLI, TUI (ratatui), workspace bertab (vt100), file browser,
                       rz/sz, Agent Bridge (MCP stdio) + link ke workspace
+  termirustin-desktop/ aplikasi desktop Tauri 2: backend Rust (src/) di atas core,
+                      tampilan HTML/CSS/JS tanpa build step (ui/, xterm.js disertakan)
 ```
 
-`termirustin-core` sengaja dipisahkan agar GUI (misalnya Tauri atau egui) bisa dibangun di atasnya nanti.
+`cargo build` dan `cargo test` di root hanya membangun core dan CLI, supaya tidak butuh WebKitGTK.
+Aplikasi desktop dibangun dengan `cargo build -p termirustin-desktop`.
 
 ## Belum ada (roadmap)
 
-- GUI desktop dan aplikasi mobile
+- Aplikasi mobile (iOS/Android)
+- Di aplikasi desktop: rz/sz di tab terminal, dan split view (sekarang satu terminal per tab)
 - Seleksi teks dan scrollback dengan mouse di dalam workspace (sekarang pakai seleksi bawaan terminal Anda)
 - Salin folder secara rekursif di file browser (sekarang per file)
 

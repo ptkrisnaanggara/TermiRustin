@@ -77,6 +77,81 @@ pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// List a local directory the same way as [`list`]. A symlink to a
+/// directory counts as a directory.
+pub fn list_local(dir: &Path) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
+        let e = e?;
+        let meta = std::fs::symlink_metadata(e.path())?;
+        let ft = meta.file_type();
+        let kind = if ft.is_symlink() {
+            if e.path().is_dir() {
+                EntryKind::Dir
+            } else {
+                EntryKind::Symlink
+            }
+        } else if ft.is_dir() {
+            EntryKind::Dir
+        } else if ft.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        out.push(Entry {
+            name: e.file_name().to_string_lossy().into_owned(),
+            kind,
+            size: meta.len(),
+            modified: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as u32),
+            mode,
+        });
+    }
+    out.sort_by(|a, b| {
+        (b.kind == EntryKind::Dir)
+            .cmp(&(a.kind == EntryKind::Dir))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(out)
+}
+
+/// Read a remote text file of at most `max` bytes. Binary files (with NUL
+/// bytes or invalid UTF-8) are refused.
+pub async fn read_text(sftp: &SftpSession, remote: &str, max: usize) -> Result<String> {
+    let (data, truncated) = read_prefix(sftp, remote, max).await?;
+    if truncated {
+        anyhow::bail!(
+            "{remote} is larger than {} and was not opened",
+            crate::monitor::human_bytes(max as f64)
+        );
+    }
+    if data.contains(&0) {
+        anyhow::bail!("{remote} looks like a binary file");
+    }
+    String::from_utf8(data).map_err(|_| anyhow::anyhow!("{remote} is not UTF-8 text"))
+}
+
+/// Replace a remote file's contents (an existing file keeps its permissions).
+pub async fn write_file(sftp: &SftpSession, remote: &str, data: &[u8]) -> Result<()> {
+    let mut f = sftp
+        .create(remote)
+        .await
+        .with_context(|| format!("writing {remote}"))?;
+    f.write_all(data).await?;
+    f.shutdown().await?;
+    Ok(())
+}
+
 /// Copy a remote file to a local path. Returns the number of bytes copied.
 pub async fn download(
     sftp: &SftpSession,

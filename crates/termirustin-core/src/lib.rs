@@ -3,6 +3,7 @@
 //! The CLI/TUI binary and any future GUI front-end are built on top of this
 //! crate, so the logic here stays free of terminal or window handling.
 
+pub mod agent_link;
 pub mod agents;
 pub mod ai;
 pub mod audit;

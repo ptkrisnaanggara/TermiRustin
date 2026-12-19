@@ -1,6 +1,6 @@
 //! TermiRustin — a cross-platform SSH workspace for the terminal.
 
-mod agent_link;
+use termirustin_core::agent_link;
 mod bridge;
 mod monitor_ui;
 mod prompt;
@@ -780,11 +780,7 @@ fn print_audit(r: &authlog::Report, threshold: u32) {
 }
 
 async fn run_checked(session: &SshSession, command: &str) -> Result<String> {
-    let out = session.exec(command).await?;
-    if !out.success() {
-        bail!("`{command}` failed: {}", out.stderr_str().trim());
-    }
-    Ok(out.stdout_str())
+    session.exec_checked(command).await
 }
 
 async fn docker_cmd(session: &SshSession, action: DockerCmd) -> Result<()> {
@@ -1641,16 +1637,7 @@ pub async fn quota_status(
     session: &SshSession,
     cfg: &traffic::QuotaConfig,
 ) -> Result<traffic::QuotaStatus> {
-    let out = session.exec(traffic::VNSTAT_COMMAND).await?;
-    if out.stdout_str().trim().is_empty() {
-        bail!(
-            "vnstat is not installed or has no data on the server; install it (e.g. `apt install vnstat`) to track traffic per billing period"
-        );
-    }
-    let today = chrono::Local::now().date_naive();
-    let start = traffic::period_start(today, cfg.reset_day);
-    let (rx, tx) = traffic::vnstat_usage(&out.stdout_str(), start)?;
-    traffic::status(cfg, today, rx, tx)
+    traffic::fetch_status(session, cfg).await
 }
 
 fn print_quota(st: &traffic::QuotaStatus) {

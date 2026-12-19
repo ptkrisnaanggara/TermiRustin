@@ -134,6 +134,20 @@ pub fn status(cfg: &QuotaConfig, today: NaiveDate, rx: u64, tx: u64) -> Result<Q
     })
 }
 
+/// Read this period's usage from vnstat on the server.
+pub async fn fetch_status(session: &crate::SshSession, cfg: &QuotaConfig) -> Result<QuotaStatus> {
+    let out = session.exec(VNSTAT_COMMAND).await?;
+    if out.stdout_str().trim().is_empty() {
+        anyhow::bail!(
+            "vnstat is not installed or has no data on the server; install it (e.g. `apt install vnstat`) to track traffic per billing period"
+        );
+    }
+    let today = chrono::Local::now().date_naive();
+    let start = period_start(today, cfg.reset_day);
+    let (rx, tx) = vnstat_usage(&out.stdout_str(), start)?;
+    status(cfg, today, rx, tx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

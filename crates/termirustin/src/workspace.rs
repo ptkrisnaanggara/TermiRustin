@@ -1651,6 +1651,20 @@ fn ctrl_byte(c: char) -> Option<u8> {
     })
 }
 
+/// Receive agent commands from the bridge while this workspace runs.
+pub async fn link(tx: mpsc::UnboundedSender<AppEvent>) -> Option<crate::agent_link::imp::Guard> {
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    let guard = crate::agent_link::listen(req_tx).await?;
+    tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            if tx.send(AppEvent::Agent(req)).is_err() {
+                break;
+            }
+        }
+    });
+    Some(guard)
+}
+
 /// Open the workspace from the command line.
 pub async fn open(store: Store, targets: Vec<String>) -> Result<()> {
     let mut initial = Vec::new();
@@ -1658,7 +1672,7 @@ pub async fn open(store: Store, targets: Vec<String>) -> Result<()> {
         initial.push(store.resolve(t).with_context(|| format!("resolving {t}"))?);
     }
     let mut ws = Workspace::new(store);
-    let _link = crate::agent_link::listen(ws.sender()).await;
+    let _link = link(ws.sender()).await;
     let mut terminal = ratatui::init();
     let result = ws.run(&mut terminal, initial).await;
     ratatui::restore();

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
@@ -121,56 +121,10 @@ fn join_local(dir: &str, name: &str) -> String {
     }
 }
 
-fn list_local(dir: &str) -> Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).with_context(|| format!("listing {dir}"))? {
-        let e = e?;
-        let meta = std::fs::symlink_metadata(e.path())?;
-        let ft = meta.file_type();
-        let kind = if ft.is_symlink() {
-            if e.path().is_dir() {
-                EntryKind::Dir
-            } else {
-                EntryKind::Symlink
-            }
-        } else if ft.is_dir() {
-            EntryKind::Dir
-        } else if ft.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Other
-        };
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            Some(meta.permissions().mode() & 0o7777)
-        };
-        #[cfg(not(unix))]
-        let mode = None;
-        out.push(Entry {
-            name: e.file_name().to_string_lossy().into_owned(),
-            kind,
-            size: meta.len(),
-            modified: meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as u32),
-            mode,
-        });
-    }
-    out.sort_by(|a, b| {
-        (b.kind == EntryKind::Dir)
-            .cmp(&(a.kind == EntryKind::Dir))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    Ok(out)
-}
-
 impl Browser {
     async fn refresh(&mut self, side: Side, keep: Option<String>) {
         match side {
-            Side::Local => match list_local(&self.local.dir) {
+            Side::Local => match sftp::list_local(std::path::Path::new(&self.local.dir)) {
                 Ok(e) => {
                     self.local.error = None;
                     self.local.set_entries(e, self.show_hidden, keep.as_deref());

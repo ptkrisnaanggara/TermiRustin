@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/termirustin-core", "crates/termirustin"]
+members = ["crates/termirustin-core", "crates/termirustin", "crates/termirustin-desktop"]
+# The desktop app needs system WebView libraries to build (WebKitGTK on
+# Linux), so plain `cargo build` / `cargo test` leave it out. Build it with
+# `cargo build -p termirustin-desktop`.
+default-members = ["crates/termirustin-core", "crates/termirustin"]
 
 [workspace.package]
 version = "0.1.0"
