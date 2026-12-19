@@ -10,6 +10,7 @@ pub mod authlog;
 pub mod docker;
 pub mod keys;
 pub mod monitor;
+pub mod netcheck;
 pub mod paths;
 pub mod profile;
 pub mod recording;

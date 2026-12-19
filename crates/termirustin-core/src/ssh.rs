@@ -311,6 +311,26 @@ impl SshSession {
             .map_err(|_| anyhow!("command timed out after {}s", limit.as_secs()))?
     }
 
+    /// Run a command, feeding `input` to its stdin, and collect its output.
+    pub async fn exec_with_input(&self, command: &str, input: &[u8]) -> Result<ExecOutput> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        for chunk in input.chunks(32 * 1024) {
+            channel.data(chunk).await?;
+        }
+        channel.eof().await?;
+        let mut out = ExecOutput::default();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => out.exit_status = Some(exit_status),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// Open an interactive shell with a PTY of the given size.
     pub async fn open_shell(
         &self,

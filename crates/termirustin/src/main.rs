@@ -17,7 +17,7 @@ use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::ssh::ConnectOptions;
 use termirustin_core::{
     Connection, HostKeyPolicy, SshSession, Store, agents, ai, audit, authlog, docker, keys,
-    monitor, paths, recording, sftp, sshconfig, traffic,
+    monitor, netcheck, paths, recording, sftp, sshconfig, traffic,
 };
 
 use crate::prompt::{TerminalPrompter, confirm};
@@ -151,6 +151,11 @@ enum Cmd {
         #[command(subcommand)]
         action: QuotaCmd,
     },
+    /// Network path checks: latency, throughput, packet loss, 7-day history.
+    Net {
+        #[command(subcommand)]
+        action: NetCmd,
+    },
     /// Agent Bridge for AI agents (MCP).
     Agent {
         #[command(subcommand)]
@@ -281,6 +286,63 @@ enum SnipCmd {
         target: String,
         /// Placeholder values as KEY=VALUE.
         vars: Vec<String>,
+    },
+}
+
+#[derive(clap::Args, Clone)]
+struct NetOpts {
+    /// Internet host the server pings (0 to skip).
+    #[arg(long, default_value = "1.1.1.1")]
+    target: String,
+    /// MB moved in each direction for the throughput test (0 to skip).
+    #[arg(long, default_value_t = 4)]
+    size_mb: usize,
+    /// Do not ping the server from this machine.
+    #[arg(long)]
+    no_local_ping: bool,
+}
+
+impl NetOpts {
+    fn options(&self) -> netcheck::Options {
+        netcheck::Options {
+            transfer_bytes: self.size_mb * 1024 * 1024,
+            rtt_samples: 5,
+            remote_target: (self.target != "0").then(|| self.target.clone()),
+            local_ping: !self.no_local_ping,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum NetCmd {
+    /// Check now. Without names: every connection with checks enabled.
+    Run {
+        names: Vec<String>,
+        #[command(flatten)]
+        opts: NetOpts,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Include a connection in scheduled checks.
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    /// Show stored results (kept for 7 days).
+    History {
+        name: String,
+        #[arg(long, default_value_t = 24)]
+        hours: i64,
+    },
+    /// Keep checking on a schedule (run it as a service, or call `net run` from cron).
+    Watch {
+        #[arg(long, default_value = "30m")]
+        every: String,
+        names: Vec<String>,
+        #[command(flatten)]
+        opts: NetOpts,
     },
 }
 
@@ -607,6 +669,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Quota { action } => quota_cmd(&mut store, action).await,
+        Cmd::Net { action } => net_cmd(&mut store, action).await,
     }
 }
 
@@ -1326,5 +1389,203 @@ fn print_quota(st: &traffic::QuotaStatus) {
     );
     if st.projected_bytes > st.limit_bytes {
         println!("⚠ On track to exceed the quota.");
+    }
+}
+
+fn net_targets(store: &Store, names: &[String]) -> Result<Vec<Connection>> {
+    if names.is_empty() {
+        let list: Vec<Connection> = store
+            .connections
+            .iter()
+            .filter(|c| c.netcheck)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            bail!(
+                "no connection has network checks enabled; name one, or run `termirustin net enable NAME`"
+            );
+        }
+        return Ok(list);
+    }
+    names.iter().map(|n| store.resolve(n)).collect()
+}
+
+async fn net_check_one(
+    store: &Store,
+    conn: &Connection,
+    opts: &netcheck::Options,
+    interactive: bool,
+) -> netcheck::CheckResult {
+    let session = if interactive {
+        connect(store, conn).await
+    } else {
+        // Unattended: never prompt, and only trust known hosts.
+        let o = ConnectOptions {
+            host_key_policy: HostKeyPolicy::Strict,
+            ..Default::default()
+        };
+        SshSession::connect(conn, store, &o, Arc::new(termirustin_core::ssh::NoPrompt)).await
+    };
+    match session {
+        Ok(s) => {
+            let r = netcheck::run(&s, &conn.name, &conn.host, opts).await;
+            let _ = s.close().await;
+            r
+        }
+        Err(e) => netcheck::CheckResult {
+            time: chrono::Local::now(),
+            connection: conn.name.clone(),
+            errors: vec![format!("connect: {e:#}")],
+            ..Default::default()
+        },
+    }
+}
+
+fn print_net(r: &netcheck::CheckResult, cmp: &[netcheck::Comparison]) {
+    let fmt = |metric: &str, v: Option<f64>, unit: &str| -> String {
+        let Some(v) = v else { return "—".into() };
+        match cmp.iter().find(|c| c.metric == metric) {
+            Some(c) if c.degraded => format!("{v:.1}{unit} ⚠ (24h median {:.1})", c.median_24h),
+            Some(c) => format!("{v:.1}{unit} (median {:.1})", c.median_24h),
+            None => format!("{v:.1}{unit}"),
+        }
+    };
+    println!("{}  {}", r.connection, r.time.format("%Y-%m-%d %H:%M"));
+    println!(
+        "  SSH command RTT  {}  jitter {}",
+        fmt("ssh_rtt_ms", r.ssh_rtt_ms, " ms"),
+        r.jitter_ms.map_or("—".into(), |j| format!("{j:.1} ms"))
+    );
+    println!(
+        "  Download         {}",
+        fmt("down_mbps", r.down_mbps, " Mbit/s")
+    );
+    println!(
+        "  Upload           {}",
+        fmt("up_mbps", r.up_mbps, " Mbit/s")
+    );
+    if let Some(p) = &r.local_ping {
+        println!(
+            "  Ping from here   loss {}  avg {}",
+            fmt("local_loss_percent", Some(p.loss_percent), "%"),
+            p.avg_ms.map_or("—".into(), |a| format!("{a:.1} ms"))
+        );
+    }
+    if let Some(p) = &r.remote_ping {
+        println!(
+            "  Server → {:<7} loss {}  avg {}",
+            p.target,
+            fmt("remote_loss_percent", Some(p.loss_percent), "%"),
+            fmt("remote_ping_ms", p.avg_ms, " ms")
+        );
+    }
+    for e in &r.errors {
+        println!("  ! {e}");
+    }
+    if cmp.iter().any(|c| c.degraded) {
+        println!("  ⚠ worse than the last 24 hours");
+    }
+}
+
+async fn net_cmd(store: &mut Store, action: NetCmd) -> Result<()> {
+    let results = netcheck::Store::default_location()?;
+    match action {
+        NetCmd::Enable { name } | NetCmd::Disable { name } if store.get(&name).is_none() => {
+            bail!("no connection named '{name}'")
+        }
+        NetCmd::Enable { name } => {
+            store.get_mut(&name).unwrap().netcheck = true;
+            store.save()?;
+            println!(
+                "Network checks enabled for '{name}'. Schedule them with `termirustin net watch --every 30m`."
+            );
+            Ok(())
+        }
+        NetCmd::Disable { name } => {
+            store.get_mut(&name).unwrap().netcheck = false;
+            store.save()?;
+            println!("Network checks disabled for '{name}'.");
+            Ok(())
+        }
+        NetCmd::Run { names, opts, json } => {
+            let opts = opts.options();
+            for conn in net_targets(store, &names)? {
+                let r = net_check_one(store, &conn, &opts, true).await;
+                let cmp = netcheck::compare(&r, &results.load(&conn.name));
+                results.append(&r)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(
+                            &serde_json::json!({ "result": r, "comparison": cmp })
+                        )?
+                    );
+                } else {
+                    print_net(&r, &cmp);
+                }
+            }
+            Ok(())
+        }
+        NetCmd::History { name, hours } => {
+            let since = chrono::Local::now() - chrono::Duration::hours(hours);
+            let rows: Vec<_> = results
+                .load(&name)
+                .into_iter()
+                .filter(|r| r.time >= since)
+                .collect();
+            if rows.is_empty() {
+                println!("No results for '{name}' in the last {hours} h.");
+                return Ok(());
+            }
+            println!(
+                "{:<12} {:>9} {:>11} {:>11} {:>8} {:>9}",
+                "time", "rtt ms", "down Mbit/s", "up Mbit/s", "loss %", "srv loss"
+            );
+            let opt = |v: Option<f64>| v.map_or("—".to_string(), |v| format!("{v:.1}"));
+            for r in &rows {
+                println!(
+                    "{:<12} {:>9} {:>11} {:>11} {:>8} {:>9}{}",
+                    r.time.format("%m-%d %H:%M"),
+                    opt(r.ssh_rtt_ms),
+                    opt(r.down_mbps),
+                    opt(r.up_mbps),
+                    opt(r.local_ping.as_ref().map(|p| p.loss_percent)),
+                    opt(r.remote_ping.as_ref().map(|p| p.loss_percent)),
+                    if r.errors.is_empty() { "" } else { "  !" }
+                );
+            }
+            let med = |f: fn(&netcheck::CheckResult) -> Option<f64>| {
+                let v: Vec<f64> = rows.iter().filter_map(f).collect();
+                if v.is_empty() {
+                    "—".to_string()
+                } else {
+                    format!("{:.1}", netcheck::median(&v))
+                }
+            };
+            println!(
+                "{:<12} {:>9} {:>11} {:>11}",
+                "median",
+                med(|r| r.ssh_rtt_ms),
+                med(|r| r.down_mbps),
+                med(|r| r.up_mbps)
+            );
+            Ok(())
+        }
+        NetCmd::Watch { every, names, opts } => {
+            let interval = netcheck::parse_interval(&every)?;
+            let opts = opts.options();
+            eprintln!("Checking every {every}. Stop with Ctrl-C.");
+            loop {
+                // Re-read the profiles each round so enable/disable takes effect.
+                let current = Store::load_default()?;
+                for conn in net_targets(&current, &names)? {
+                    let r = net_check_one(&current, &conn, &opts, false).await;
+                    let cmp = netcheck::compare(&r, &results.load(&conn.name));
+                    results.append(&r)?;
+                    print_net(&r, &cmp);
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
     }
 }

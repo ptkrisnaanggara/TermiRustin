@@ -26,6 +26,7 @@ open source, dan berbasis terminal.
 | Snippet | `snip add/ls/rm/run` | Perintah tersimpan dengan `{{placeholder}}` |
 | Riwayat perintah | `history NAMA [cari]` | Dari `exec`, `snip run`, dan yang diketik di shell interaktif (baris yang diedit dengan panah/Tab diabaikan; baris berawalan spasi tidak dicatat) |
 | Edit file remote | `edit NAMA PATH` | Buka di `$VISUAL`/`$EDITOR` lokal, simpan balik jika berubah (izin file dipertahankan). Editor GUI: `EDITOR="code --wait"` |
+| Jaringan | `net run [NAMA]`, `net enable NAMA`, `net watch --every 30m`, `net history NAMA` | RTT perintah SSH + jitter, throughput unduh/unggah, packet loss dari sini ke server dan dari server ke internet (`--target`). Disimpan 7 hari; tiap hasil dibandingkan dengan median 24 jam dan ditandai ⚠ bila memburuk |
 | Kuota trafik | `quota set NAMA 1000 --reset-day 15`, `quota show NAMA` | Dari `vnstat` di server; tampil juga di dashboard monitor beserta proyeksi akhir periode |
 | Rekaman sesi | `rec list/play/search` | Format asciicast v2 (bisa diputar `asciinema`), file `0600` |
 | AI (BYOK) | `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
@@ -51,6 +52,16 @@ termirustin connect web --record
 termirustin monitor web
 termirustin audit web            # perlu akses baca log (root / grup adm / systemd-journal)
 termirustin key install web      # pindah dari password ke key
+```
+
+## Pengecekan jaringan terjadwal
+
+`net watch` berjalan terus dan memeriksa setiap koneksi yang di-`net enable`. Mode ini tidak pernah
+menampilkan prompt: login hanya lewat ssh-agent atau key tanpa passphrase, dan hanya ke host yang
+sudah ada di `known_hosts`. Jalankan sebagai service, atau panggil `net run` dari cron:
+
+```cron
+*/30 * * * * termirustin net run >/dev/null 2>&1
 ```
 
 ## Keamanan
@@ -118,7 +129,6 @@ crates/
 
 - GUI desktop dan aplikasi mobile
 - Tab terminal di dalam TUI (sekarang satu sesi per jendela terminal)
-- Tes jaringan terjadwal (bandwidth, packet loss, latency) dan riwayat 7 hari
 - Rekaman terenkripsi, sinkronisasi terenkripsi antar perangkat
 - SFTP dua panel
 - Transfer `rz/sz`
