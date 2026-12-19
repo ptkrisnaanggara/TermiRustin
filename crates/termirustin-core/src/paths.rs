@@ -60,6 +60,14 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Where downloads go: the user's Downloads folder, else the home directory.
+pub fn download_dir() -> Option<PathBuf> {
+    directories::UserDirs::new()
+        .and_then(|d| d.download_dir().map(Path::to_path_buf))
+        .filter(|p| p.is_dir())
+        .or_else(home_dir)
+}
+
 /// `~/.ssh`.
 pub fn ssh_dir() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".ssh"))

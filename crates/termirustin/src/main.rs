@@ -1,10 +1,14 @@
 //! TermiRustin — a cross-platform SSH workspace for the terminal.
 
+mod agent_link;
 mod bridge;
 mod monitor_ui;
 mod prompt;
+mod sftp_ui;
 mod shell;
 mod tui;
+mod workspace;
+mod zmodem;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -40,6 +44,11 @@ struct Cli {
 enum Cmd {
     /// Open the connection manager (the default when no command is given).
     Ui,
+    /// Workspace: several shells in tabs, with history, snippets, AI, files and monitor.
+    Ws {
+        /// Connections to open as tabs.
+        targets: Vec<String>,
+    },
     /// List saved connections, optionally filtered.
     #[command(alias = "ls")]
     List { query: Option<String> },
@@ -469,6 +478,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command.unwrap_or(Cmd::Ui) {
         Cmd::Ui => tui::run(store).await,
+        Cmd::Ws { targets } => workspace::open(store, targets).await,
 
         Cmd::List { query } => {
             let list = store.search(query.as_deref().unwrap_or(""));
@@ -575,7 +585,15 @@ async fn run(cli: Cli) -> Result<()> {
             let conn = store.resolve(&target)?;
             let session = connect(&store, &conn).await?;
             let recorder = if record {
-                Some(start_recording(&conn.name)?)
+                let (cols, rows) = shell::term_size();
+                let (rec, encrypted) = start_recording(&conn.name, cols, rows)?;
+                if !encrypted {
+                    eprintln!(
+                        "Recording to {} (not encrypted; run `termirustin rec vault init` to encrypt recordings).",
+                        rec.path.display()
+                    );
+                }
+                Some(rec)
             } else {
                 None
             };
@@ -1128,18 +1146,13 @@ fn unlock_vault() -> Result<x25519_dalek::StaticSecret> {
     vault.unlock(&passphrase("Recording vault passphrase: ", false)?)
 }
 
-pub fn start_recording(name: &str) -> Result<recording::Recorder> {
-    let (cols, rows) = shell::term_size();
+/// Start a recording, encrypted when a vault exists. Returns whether it is.
+pub fn start_recording(name: &str, cols: u16, rows: u16) -> Result<(recording::Recorder, bool)> {
     let vault = load_vault()?;
     let path = recording::new_recording_path(&paths::recordings_dir()?, name, vault.is_some());
     let public = vault.as_ref().map(|v| v.public_key()).transpose()?;
-    if public.is_none() {
-        eprintln!(
-            "Recording to {} (not encrypted; run `termirustin rec vault init` to encrypt recordings).",
-            path.display()
-        );
-    }
-    recording::Recorder::create(&path, cols, rows, name, public.as_ref())
+    let rec = recording::Recorder::create(&path, cols, rows, name, public.as_ref())?;
+    Ok((rec, public.is_some()))
 }
 
 fn rec_cmd(action: RecCmd) -> Result<()> {

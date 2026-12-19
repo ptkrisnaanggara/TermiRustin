@@ -29,6 +29,8 @@ const MAX_OUTPUT: usize = 100 * 1024;
 pub struct Bridge {
     read_only: bool,
     skip_approval: bool,
+    /// Run commands in a running workspace's tab when there is one.
+    use_workspace: bool,
     agent: String,
     sessions: HashMap<String, Arc<SshSession>>,
     audit_path: std::path::PathBuf,
@@ -39,6 +41,7 @@ impl Bridge {
         Ok(Self {
             read_only,
             skip_approval: false,
+            use_workspace: true,
             agent: "unknown-agent".into(),
             sessions: HashMap::new(),
             audit_path: paths::agent_audit_log()?,
@@ -254,6 +257,28 @@ impl Bridge {
                     .and_then(Value::as_u64)
                     .unwrap_or(60)
                     .clamp(1, 3600);
+                let connection = allowed_connection(str_arg(args, "connection")?)?;
+                if self.use_workspace {
+                    let req = crate::agent_link::WireRequest {
+                        agent: self.agent.clone(),
+                        connection: connection.name.clone(),
+                        command: command.to_string(),
+                    };
+                    if let Some(reply) =
+                        crate::agent_link::run_in_workspace(&req, Duration::from_secs(timeout))
+                            .await?
+                    {
+                        if let Some(err) = reply.error {
+                            bail!(err);
+                        }
+                        entry.exit_status = reply.exit_code.map(|c| c as u32);
+                        return Ok(format!(
+                            "exit status: {}\n(ran in a visible tab of the user's TermiRustin workspace; stdout and stderr are combined)\n--- output ---\n{}",
+                            reply.exit_code.map_or("unknown".into(), |c| c.to_string()),
+                            truncate(&reply.output)
+                        ));
+                    }
+                }
                 let s = self.session(args).await?;
                 let out = s
                     .exec_timeout(command, Duration::from_secs(timeout))
@@ -341,12 +366,8 @@ impl Bridge {
     /// the user's allow-list on every call so a revoke takes effect at once.
     async fn session(&mut self, args: &Value) -> Result<Arc<SshSession>> {
         let name = str_arg(args, "connection")?;
+        let conn = allowed_connection(name)?;
         let store = Store::load_default()?;
-        let conn = store
-            .get(name)
-            .filter(|c| c.agent_allowed)
-            .ok_or_else(|| anyhow!("connection '{name}' does not exist or the user has not allowed agents to use it"))?
-            .clone();
         if let Some(s) = self.sessions.get(name) {
             return Ok(s.clone());
         }
@@ -359,6 +380,19 @@ impl Bridge {
         self.sessions.insert(name.to_string(), session.clone());
         Ok(session)
     }
+}
+
+/// A saved connection the user has allowed agents to use.
+fn allowed_connection(name: &str) -> Result<termirustin_core::Connection> {
+    Store::load_default()?
+        .get(name)
+        .filter(|c| c.agent_allowed)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "connection '{name}' does not exist or the user has not allowed agents to use it"
+            )
+        })
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: Vec<&str>) -> Value {
@@ -402,6 +436,7 @@ mod tests {
         Bridge {
             read_only,
             skip_approval: true,
+            use_workspace: false,
             agent: "test".into(),
             sessions: HashMap::new(),
             audit_path: std::env::temp_dir().join("trs-bridge-test.jsonl"),

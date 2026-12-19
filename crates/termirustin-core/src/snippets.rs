@@ -86,6 +86,22 @@ impl Snippets {
     }
 }
 
+/// The distinct `{{name}}` placeholders in a command, in order of appearance.
+pub fn placeholders(command: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = command;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else { break };
+        let name = after[..end].trim().to_string();
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
 /// Fill `{{name}}` placeholders. Unfilled placeholders are an error.
 pub fn render(command: &str, vars: &[(String, String)]) -> Result<String> {
     let mut out = command.to_string();
@@ -240,6 +256,15 @@ impl LineCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_placeholders() {
+        assert_eq!(
+            placeholders("scp {{file}} {{host}}:{{file}} {{ x"),
+            vec!["file", "host"]
+        );
+        assert!(placeholders("ls -la").is_empty());
+    }
 
     #[test]
     fn render_placeholders() {

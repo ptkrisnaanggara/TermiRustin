@@ -12,7 +12,10 @@ open source, dan berbasis terminal.
 
 | Area | Perintah | Keterangan |
 |---|---|---|
-| Pengelola koneksi (TUI) | `termirustin` | Daftar, cari (`/`), favorit (`f`), grup, tag, buka shell (Enter), monitor (`m`), izin agen (`a`) |
+| Pengelola koneksi (TUI) | `termirustin` | Daftar, cari (`/`), favorit (`f`), grup, tag, buka di workspace (Enter), shell biasa (`s`), monitor (`m`), izin agen (`a`) |
+| Workspace (tab) | `ws [NAMA...]` | Beberapa shell dalam tab di satu jendela, dengan emulator terminal, scrollback, riwayat, snippet, AI, file browser, monitor, dan rekaman per tab. Lihat [Workspace](#workspace) |
+| File browser dua panel | `Alt+f` di workspace | Komputer ini di kiri, server di kanan: salin dua arah dengan progres, edit file remote, buat/hapus folder |
+| Transfer `rz`/`sz` | ketik `rz` atau `sz FILE` di tab | ZMODEM lewat lrzsz lokal: unduhan masuk ke folder Downloads, unggahan memilih file lokal |
 | Profil | `add`, `ls`, `rm`, `fav` | Disimpan di `connections.toml`. **Tidak pernah menyimpan password** |
 | Impor | `import` | Dari `~/.ssh/config` (Host, HostName, User, Port, IdentityFile, ProxyJump) |
 | Terminal | `connect NAMA [--record]` | Shell interaktif dengan PTY, ikut resize, exit code diteruskan |
@@ -31,7 +34,7 @@ open source, dan berbasis terminal.
 | Rekaman sesi | `connect --record`, `rec list/play/search/export` | Format asciicast v2 (bisa diputar `asciinema`). Setelah `rec vault init`, rekaman dienkripsi (`.tcast`) |
 | Sinkronisasi terenkripsi | `sync export FOLDER`, `sync import FOLDER [--dry-run]` | Koneksi, snippet, dan private key dalam satu file terenkripsi di folder bersama (Dropbox, iCloud Drive, Syncthing, …) |
 | AI (BYOK) | `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
-| Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain |
+| Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain. Saat workspace terbuka, perintah agen berjalan di tab yang terlihat dan berlabel nama agen |
 
 ## Instalasi
 
@@ -54,6 +57,29 @@ termirustin monitor web
 termirustin audit web            # perlu akses baca log (root / grup adm / systemd-journal)
 termirustin key install web      # pindah dari password ke key
 ```
+
+## Workspace
+
+`termirustin ws web db` (atau Enter di pengelola koneksi) membuka tab untuk setiap koneksi.
+Tab pada koneksi yang sama memakai satu koneksi SSH bersama. Pintasan memakai Alt, jadi semua
+tombol Ctrl tetap sampai ke shell:
+
+| Tombol | Fungsi |
+|---|---|
+| `Alt+1..9`, `Alt+n` / `Alt+p` | pindah tab |
+| `Alt+t` / `Alt+d` / `Alt+w` | tab baru / duplikat / tutup |
+| `Alt+j` | riwayat perintah (disisipkan, tidak langsung dijalankan) |
+| `Alt+s` | snippet; `{{placeholder}}` ditanyakan satu per satu |
+| `Alt+k` | AI: tulis kebutuhan dalam bahasa biasa, perintahnya disisipkan di prompt (tidak dijalankan; perintah berbahaya diberi peringatan merah) |
+| `Alt+l` | AI: jelaskan isi layar (error terakhir dan cara memperbaikinya) |
+| `Alt+f` | file browser dua panel (SFTP) |
+| `Alt+m` | dashboard monitor server |
+| `Alt+r` | mulai / hentikan rekaman tab ini (terenkripsi bila ada vault) |
+| `Shift+PgUp` / `Shift+PgDn` | scrollback |
+| `Alt+h` / `Alt+q` | bantuan / keluar |
+
+Shell yang berakhir tetap terlihat: Enter menyambung ulang. `rz`/`sz` butuh lrzsz terpasang di
+komputer ini dan di server.
 
 ## Pengecekan jaringan terjadwal
 
@@ -123,6 +149,12 @@ Aturannya:
 - Setiap panggilan, berhasil atau ditolak, dicatat di log audit (JSONL, `0600`), termasuk
   potongan awal output yang diterima agen.
 - Host, perintah, dan output yang dikembalikan **memang dikirim ke agen** (dan ke penyedia modelnya).
+- **Tab yang terlihat**: kalau workspace sedang terbuka, `run_command` tidak berjalan diam-diam.
+  Perintahnya diketik di tab bernama `NAMA [nama-agen]` (dibuka otomatis, tanpa memindahkan tab
+  Anda), jadi Anda melihat perintah dan output-nya secara langsung, dan `cd` berlaku untuk
+  perintah agen berikutnya. Bridge menghubungi workspace lewat socket lokal yang hanya bisa dibuka
+  user Anda (`workspace.sock`, mode `0600`; named pipe di Windows). Tanpa workspace, perintah
+  berjalan di koneksi terpisah seperti biasa. Di tab, stdout dan stderr tergabung.
 
 ## Struktur
 
@@ -131,7 +163,8 @@ crates/
   termirustin-core/   library tanpa UI: profil, ssh_config, SSH/SFTP (russh), monitor,
                       audit log, docker, key, rekaman, AI, log audit agen, snippet,
                       cek jaringan, kuota, enkripsi (crypto), sinkronisasi
-  termirustin/        CLI + TUI (ratatui) + Agent Bridge (MCP stdio)
+  termirustin/        CLI, TUI (ratatui), workspace bertab (vt100), file browser,
+                      rz/sz, Agent Bridge (MCP stdio) + link ke workspace
 ```
 
 `termirustin-core` sengaja dipisahkan agar GUI (misalnya Tauri atau egui) bisa dibangun di atasnya nanti.
@@ -139,9 +172,8 @@ crates/
 ## Belum ada (roadmap)
 
 - GUI desktop dan aplikasi mobile
-- Tab terminal di dalam TUI (sekarang satu sesi per jendela terminal)
-- SFTP dua panel
-- Transfer `rz/sz`
+- Seleksi teks dan scrollback dengan mouse di dalam workspace (sekarang pakai seleksi bawaan terminal Anda)
+- Salin folder secara rekursif di file browser (sekarang per file)
 
 ## Lisensi
 

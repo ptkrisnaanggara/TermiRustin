@@ -65,6 +65,7 @@ enum Action {
     None,
     Quit,
     Connect(Connection),
+    Workspace(Connection),
     Monitor(Connection),
 }
 
@@ -115,6 +116,17 @@ pub async fn run(store: Store) -> Result<()> {
                     Err(e) => format!("{}: {e:#}", conn.name),
                 };
             }
+            Action::Workspace(conn) => {
+                let mut ws = crate::workspace::Workspace::new(app.store.clone());
+                let link = crate::agent_link::listen(ws.sender()).await;
+                let result = ws.run(&mut terminal, vec![conn]).await;
+                drop(link);
+                let _ = terminal.clear();
+                app.status = match result {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("workspace: {e:#}"),
+                };
+            }
             Action::Monitor(conn) => {
                 ratatui::restore();
                 let session = connect(&app.store, &conn).await;
@@ -144,7 +156,7 @@ pub async fn run(store: Store) -> Result<()> {
 /// Re-enter the TUI after running something in the plain terminal. The
 /// screen is cleared explicitly: a fresh ratatui terminal only draws cells
 /// that differ from a blank screen, so leftovers would otherwise remain.
-fn reinit() -> ratatui::DefaultTerminal {
+pub fn reinit() -> ratatui::DefaultTerminal {
     let terminal = ratatui::init();
     let _ = crossterm::execute!(
         std::io::stdout(),
@@ -153,7 +165,7 @@ fn reinit() -> ratatui::DefaultTerminal {
     terminal
 }
 
-fn pause() {
+pub fn pause() {
     eprintln!("\nPress Enter to return…");
     let mut s = String::new();
     let _ = std::io::stdin().read_line(&mut s);
@@ -211,7 +223,12 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Action {
             KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
             KeyCode::Char('/') => app.mode = Mode::Search,
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('t') => {
+                if let Some(c) = app.selected() {
+                    return Action::Workspace(c);
+                }
+            }
+            KeyCode::Char('s') => {
                 if let Some(c) = app.selected() {
                     return Action::Connect(c);
                 }
@@ -384,7 +401,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     };
     f.render_widget(Paragraph::new(search_line), search);
     f.render_widget(
-        Paragraph::new(" ↑↓ move  Enter connect  m monitor  / search  f favorite  a agent access  d delete  q quit").dim(),
+        Paragraph::new(" ↑↓ move  Enter open in workspace  s plain shell  m monitor  / search  f favorite  a agent access  d delete  q quit").dim(),
         footer,
     );
 }

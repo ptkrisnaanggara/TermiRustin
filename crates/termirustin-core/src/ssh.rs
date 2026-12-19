@@ -355,6 +355,11 @@ impl SshSession {
             .context("starting SFTP")
     }
 
+    /// Whether the connection has gone away.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
     pub async fn close(self) -> Result<()> {
         self.handle
             .disconnect(Disconnect::ByApplication, "", "en")
