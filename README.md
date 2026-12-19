@@ -39,6 +39,12 @@ dan open source.
 
 ## Instalasi
 
+**Unduhan siap pakai** ada di halaman [Releases](https://github.com/ptkrisnaanggara/TermiRustin/releases):
+`.AppImage`/`.deb`/`.rpm` untuk Linux, `.dmg` universal untuk macOS, `.msi`/`-setup.exe` untuk Windows,
+plus arsip CLI untuk tiap sistem. Build belum ditandatangani; lihat catatan di halaman rilis.
+
+Membangun sendiri:
+
 ```bash
 cargo install --path crates/termirustin
 # atau

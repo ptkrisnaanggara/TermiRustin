@@ -183,7 +183,7 @@ mod list_tests {
 
     #[test]
     fn lists_generated_keys() {
-        let dir = std::env::temp_dir().join(format!("trs-keys-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("trs-keylist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         generate_ed25519(&dir.join("id_test"), "me@test").unwrap();
