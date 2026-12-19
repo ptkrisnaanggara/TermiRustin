@@ -30,15 +30,23 @@ function h(tag, attrs = {}, ...children) {
     else if (k === "html") el.innerHTML = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
+  el.append(...kids(children));
+  return el;
+}
+/** Flatten children into nodes; null/false are skipped, and an object is never shown as "[object …]". */
+function kids(children) {
+  const out = [];
   for (const c of children.flat(Infinity)) {
     if (c === null || c === undefined || c === false) continue;
-    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    if (c instanceof Node) out.push(c);
+    else if (typeof c === "object") window.__errors.push("non-node child: " + Object.prototype.toString.call(c));
+    else out.push(document.createTextNode(String(c)));
   }
-  return el;
+  return out;
 }
 /** Replace an element's children, skipping null/false like h() does. */
 function fill(el, ...children) {
-  el.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+  el.replaceChildren(...kids(children));
 }
 function bytes(n) {
   if (!Number.isFinite(n)) return "—";
