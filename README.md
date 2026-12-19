@@ -28,7 +28,8 @@ open source, dan berbasis terminal.
 | Edit file remote | `edit NAMA PATH` | Buka di `$VISUAL`/`$EDITOR` lokal, simpan balik jika berubah (izin file dipertahankan). Editor GUI: `EDITOR="code --wait"` |
 | Jaringan | `net run [NAMA]`, `net enable NAMA`, `net watch --every 30m`, `net history NAMA` | RTT perintah SSH + jitter, throughput unduh/unggah, packet loss dari sini ke server dan dari server ke internet (`--target`). Disimpan 7 hari; tiap hasil dibandingkan dengan median 24 jam dan ditandai ⚠ bila memburuk |
 | Kuota trafik | `quota set NAMA 1000 --reset-day 15`, `quota show NAMA` | Dari `vnstat` di server; tampil juga di dashboard monitor beserta proyeksi akhir periode |
-| Rekaman sesi | `rec list/play/search` | Format asciicast v2 (bisa diputar `asciinema`), file `0600` |
+| Rekaman sesi | `connect --record`, `rec list/play/search/export` | Format asciicast v2 (bisa diputar `asciinema`). Setelah `rec vault init`, rekaman dienkripsi (`.tcast`) |
+| Sinkronisasi terenkripsi | `sync export FOLDER`, `sync import FOLDER [--dry-run]` | Koneksi, snippet, dan private key dalam satu file terenkripsi di folder bersama (Dropbox, iCloud Drive, Syncthing, …) |
 | AI (BYOK) | `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
 | Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain |
 
@@ -72,7 +73,16 @@ sudah ada di `known_hosts`. Jalankan sebagai service, atau panggil `net run` dar
   profil (atau `~/.ssh/id_ed25519|id_ecdsa|id_rsa`) → password → keyboard-interactive (OTP/2FA).
   Login dua faktor (mis. key + kode) didukung.
   Password dan passphrase hanya ditanyakan saat dibutuhkan, tidak pernah disimpan.
-- **Rekaman sesi** bisa berisi data sensitif; file dibuat dengan izin `0600`.
+- **Rekaman sesi** bisa berisi data sensitif; file dibuat dengan izin `0600`. Dengan vault
+  (`rec vault init`), rekaman ditulis terenkripsi: setiap rekaman memakai kunci X25519 sementara
+  terhadap public key vault, lalu tiap baris dienkripsi XChaCha20-Poly1305 dan diberi nomor urut.
+  Merekam tidak butuh passphrase; memutar dan mencari butuh. `rec encrypt` mengenkripsi rekaman
+  lama. Passphrase vault tidak bisa dipulihkan.
+- **Sinkronisasi**: satu file yang dienkripsi dengan passphrase (Argon2id + XChaCha20-Poly1305).
+  Penyedia folder tidak pernah melihat isinya. Saat impor, entri dengan nama sama diganti, entri
+  lokal lain tetap ada, dan key lokal tidak pernah ditimpa: key sinkronan yang berbeda disimpan
+  sebagai `NAMA-synced1`. Pakai `--no-keys` agar private key tidak ikut. Untuk skrip, passphrase
+  bisa diberikan lewat `TERMIRUSTIN_PASSPHRASE`.
 
 ## Asisten AI
 
@@ -119,7 +129,8 @@ Aturannya:
 ```
 crates/
   termirustin-core/   library tanpa UI: profil, ssh_config, SSH/SFTP (russh), monitor,
-                      audit log, docker, key, rekaman, AI, log audit agen
+                      audit log, docker, key, rekaman, AI, log audit agen, snippet,
+                      cek jaringan, kuota, enkripsi (crypto), sinkronisasi
   termirustin/        CLI + TUI (ratatui) + Agent Bridge (MCP stdio)
 ```
 
@@ -129,7 +140,6 @@ crates/
 
 - GUI desktop dan aplikasi mobile
 - Tab terminal di dalam TUI (sekarang satu sesi per jendela terminal)
-- Rekaman terenkripsi, sinkronisasi terenkripsi antar perangkat
 - SFTP dua panel
 - Transfer `rz/sz`
 

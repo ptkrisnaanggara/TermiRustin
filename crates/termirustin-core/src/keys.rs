@@ -29,28 +29,9 @@ pub fn generate_ed25519(path: &Path, comment: &str) -> Result<String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    write_private(path, private.as_bytes())?;
+    crate::paths::create_private(path, private.as_bytes())?;
     std::fs::write(public_path(path), format!("{public}\n"))?;
     Ok(public)
-}
-
-#[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    f.write_all(data)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    std::fs::write(path, data).with_context(|| format!("creating {}", path.display()))
 }
 
 pub fn public_path(private: &Path) -> PathBuf {

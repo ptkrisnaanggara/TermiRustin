@@ -7,6 +7,7 @@ pub mod agents;
 pub mod ai;
 pub mod audit;
 pub mod authlog;
+pub mod crypto;
 pub mod docker;
 pub mod keys;
 pub mod monitor;
@@ -18,6 +19,7 @@ pub mod sftp;
 pub mod snippets;
 pub mod ssh;
 pub mod sshconfig;
+pub mod sync;
 pub mod traffic;
 
 pub use profile::{Connection, Store};

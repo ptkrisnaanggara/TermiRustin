@@ -16,8 +16,8 @@ use clap::{Parser, Subcommand};
 use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::ssh::ConnectOptions;
 use termirustin_core::{
-    Connection, HostKeyPolicy, SshSession, Store, agents, ai, audit, authlog, docker, keys,
-    monitor, netcheck, paths, recording, sftp, sshconfig, traffic,
+    Connection, HostKeyPolicy, SshSession, Store, agents, ai, audit, authlog, crypto, docker, keys,
+    monitor, netcheck, paths, recording, sftp, sshconfig, sync, traffic,
 };
 
 use crate::prompt::{TerminalPrompter, confirm};
@@ -129,10 +129,15 @@ enum Cmd {
         #[command(subcommand)]
         action: AiCmd,
     },
-    /// Session recordings.
+    /// Session recordings (encrypted once a vault exists: `rec vault init`).
     Rec {
         #[command(subcommand)]
         action: RecCmd,
+    },
+    /// Encrypted sync of connections, snippets and keys through a shared folder.
+    Sync {
+        #[command(subcommand)]
+        action: SyncCmd,
     },
     /// Saved commands, with {{placeholders}}.
     Snip {
@@ -262,6 +267,43 @@ enum RecCmd {
     /// Search the text of all recordings.
     Search {
         query: String,
+    },
+    /// Encryption of recordings.
+    Vault {
+        #[command(subcommand)]
+        action: VaultCmd,
+    },
+    /// Encrypt every existing plain recording (originals are removed).
+    Encrypt,
+    /// Write a decrypted copy as a plain asciicast file.
+    Export {
+        file: PathBuf,
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultCmd {
+    /// Create the vault; new recordings are encrypted from then on.
+    Init,
+    Status,
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Write the encrypted sync file (PATH may be a folder).
+    Export {
+        path: PathBuf,
+        /// Leave private keys out of the sync file.
+        #[arg(long)]
+        no_keys: bool,
+    },
+    /// Merge a sync file into this device. Same-named entries are replaced.
+    Import {
+        path: PathBuf,
+        /// Show what would change without changing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -533,9 +575,7 @@ async fn run(cli: Cli) -> Result<()> {
             let conn = store.resolve(&target)?;
             let session = connect(&store, &conn).await?;
             let recorder = if record {
-                let (cols, rows) = shell::term_size();
-                let path = recording::new_recording_path(&paths::recordings_dir()?, &conn.name);
-                Some(recording::Recorder::create(&path, cols, rows, &conn.name)?)
+                Some(start_recording(&conn.name)?)
             } else {
                 None
             };
@@ -642,6 +682,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Key { action } => key_cmd(&mut store, action).await,
         Cmd::Ai { action } => ai_cmd(&store, action).await,
         Cmd::Rec { action } => rec_cmd(action),
+        Cmd::Sync { action } => sync_cmd(&mut store, action),
         Cmd::Agent { action } => agent_cmd(&mut store, action).await,
         Cmd::Snip { action } => snip_cmd(&store, action).await,
         Cmd::History { target, query } => {
@@ -1052,19 +1093,60 @@ async fn ai_cmd(store: &Store, action: AiCmd) -> Result<()> {
     }
 }
 
+/// A passphrase from `TERMIRUSTIN_PASSPHRASE`, or typed at the terminal.
+fn passphrase(prompt: &str, confirm_new: bool) -> Result<zeroize::Zeroizing<String>> {
+    if let Ok(p) = std::env::var("TERMIRUSTIN_PASSPHRASE")
+        && !p.is_empty()
+    {
+        if confirm_new && p.chars().count() < 8 {
+            bail!("use a passphrase of at least 8 characters");
+        }
+        return Ok(p.into());
+    }
+    let first = zeroize::Zeroizing::new(rpassword::prompt_password(prompt)?);
+    if first.is_empty() {
+        bail!("no passphrase given");
+    }
+    if confirm_new {
+        if first.chars().count() < 8 {
+            bail!("use a passphrase of at least 8 characters");
+        }
+        let again = zeroize::Zeroizing::new(rpassword::prompt_password("Repeat passphrase: ")?);
+        if *again != *first {
+            bail!("passphrases do not match");
+        }
+    }
+    Ok(first)
+}
+
+fn load_vault() -> Result<Option<crypto::Vault>> {
+    crypto::Vault::load(&crypto::Vault::default_path()?)
+}
+
+fn unlock_vault() -> Result<x25519_dalek::StaticSecret> {
+    let vault = load_vault()?.context("no recording vault; create one with `rec vault init`")?;
+    vault.unlock(&passphrase("Recording vault passphrase: ", false)?)
+}
+
+pub fn start_recording(name: &str) -> Result<recording::Recorder> {
+    let (cols, rows) = shell::term_size();
+    let vault = load_vault()?;
+    let path = recording::new_recording_path(&paths::recordings_dir()?, name, vault.is_some());
+    let public = vault.as_ref().map(|v| v.public_key()).transpose()?;
+    if public.is_none() {
+        eprintln!(
+            "Recording to {} (not encrypted; run `termirustin rec vault init` to encrypt recordings).",
+            path.display()
+        );
+    }
+    recording::Recorder::create(&path, cols, rows, name, public.as_ref())
+}
+
 fn rec_cmd(action: RecCmd) -> Result<()> {
     let dir = paths::recordings_dir()?;
     match action {
         RecCmd::List => {
-            let mut files: Vec<_> = std::fs::read_dir(&dir)
-                .map(|it| {
-                    it.filter_map(|e| e.ok())
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|x| x == "cast"))
-                        .collect()
-                })
-                .unwrap_or_default();
-            files.sort();
+            let files = recording::list(&dir);
             if files.is_empty() {
                 println!(
                     "No recordings in {}. Record with `termirustin connect NAME --record`.",
@@ -1073,7 +1155,17 @@ fn rec_cmd(action: RecCmd) -> Result<()> {
             }
             for f in files {
                 let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-                println!("{:>10}  {}", monitor::human_bytes(size as f64), f.display());
+                let lock = if recording::is_encrypted(&f) {
+                    "encrypted"
+                } else {
+                    "plain"
+                };
+                println!(
+                    "{:>10}  {:<9}  {}",
+                    monitor::human_bytes(size as f64),
+                    lock,
+                    f.display()
+                );
             }
         }
         RecCmd::Play {
@@ -1082,16 +1174,29 @@ fn rec_cmd(action: RecCmd) -> Result<()> {
             max_idle,
         } => {
             let file = if file.exists() { file } else { dir.join(file) };
-            let cast = recording::load(&file)?;
+            let secret = if recording::is_encrypted(&file) {
+                Some(unlock_vault()?)
+            } else {
+                None
+            };
+            let cast = recording::load(&file, secret.as_ref())?;
             recording::play(&cast, &mut std::io::stdout(), speed, max_idle)?;
             println!();
         }
         RecCmd::Search { query } => {
-            let hits = recording::search(&dir, &query)?;
-            if hits.is_empty() {
+            let any_encrypted = recording::list(&dir)
+                .iter()
+                .any(|f| recording::is_encrypted(f));
+            let secret = if any_encrypted {
+                Some(unlock_vault()?)
+            } else {
+                None
+            };
+            let result = recording::search(&dir, &query, secret.as_ref())?;
+            if result.hits.is_empty() {
                 println!("No matches.");
             }
-            for h in hits {
+            for h in result.hits {
                 println!(
                     "{} @ {:>7.1}s  {}",
                     h.file.file_name().unwrap_or_default().to_string_lossy(),
@@ -1100,8 +1205,172 @@ fn rec_cmd(action: RecCmd) -> Result<()> {
                 );
             }
         }
+        RecCmd::Vault { action } => {
+            let path = crypto::Vault::default_path()?;
+            match action {
+                VaultCmd::Init => {
+                    if path.exists() {
+                        bail!("a vault already exists at {}", path.display());
+                    }
+                    eprintln!(
+                        "Choose a passphrase. It is needed to replay or search recordings, and cannot be recovered."
+                    );
+                    let pass = passphrase("New vault passphrase: ", true)?;
+                    crypto::Vault::create(&pass)?.save(&path)?;
+                    println!("Vault created at {}.", path.display());
+                    println!(
+                        "New recordings are encrypted. Encrypt older ones with `rec encrypt`."
+                    );
+                }
+                VaultCmd::Status => match load_vault()? {
+                    Some(v) => {
+                        let files = recording::list(&dir);
+                        let enc = files.iter().filter(|f| recording::is_encrypted(f)).count();
+                        println!(
+                            "Vault: {} (created {})",
+                            path.display(),
+                            v.created
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                        );
+                        println!("Recordings: {enc} encrypted, {} plain", files.len() - enc);
+                    }
+                    None => println!("No vault: recordings are stored unencrypted."),
+                },
+            }
+        }
+        RecCmd::Encrypt => {
+            let vault =
+                load_vault()?.context("no recording vault; create one with `rec vault init`")?;
+            let public = vault.public_key()?;
+            let mut n = 0;
+            for f in recording::list(&dir) {
+                if !recording::is_encrypted(&f) {
+                    let out = recording::encrypt_file(&f, &public)?;
+                    println!("{} -> {}", f.display(), out.display());
+                    n += 1;
+                }
+            }
+            println!("Encrypted {n} recording(s).");
+        }
+        RecCmd::Export { file, out } => {
+            let file = if file.exists() { file } else { dir.join(file) };
+            let secret = if recording::is_encrypted(&file) {
+                Some(unlock_vault()?)
+            } else {
+                None
+            };
+            recording::export_plain(&file, secret.as_ref(), &out)?;
+            println!("Wrote {} (unencrypted).", out.display());
+        }
     }
     Ok(())
+}
+
+fn sync_cmd(store: &mut Store, action: SyncCmd) -> Result<()> {
+    match action {
+        SyncCmd::Export { path, no_keys } => {
+            let path = sync::resolve_path(&path);
+            let snippets = Snippets::load_default()?;
+            let bundle = sync::build(store, &snippets, !no_keys)?;
+            let pass = passphrase("Sync passphrase: ", !path.exists())?;
+            // Replacing an existing file: the passphrase must open it, so the
+            // devices sharing the folder keep one passphrase.
+            if path.exists() {
+                sync::open(&std::fs::read(&path)?, &pass).with_context(|| {
+                    format!(
+                        "the passphrase does not open the existing {}; use the same passphrase, or delete that file to start over",
+                        path.display()
+                    )
+                })?;
+            }
+            sync::write(&path, &sync::seal(&bundle, &pass)?)?;
+            println!(
+                "Wrote {}: {} connection(s), {} snippet(s), {} key(s).",
+                path.display(),
+                bundle.connections.len(),
+                bundle.snippets.len(),
+                bundle.keys.len()
+            );
+        }
+        SyncCmd::Import { path, dry_run } => {
+            let path = sync::resolve_path(&path);
+            let data =
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            let bundle = sync::open(&data, &passphrase("Sync passphrase: ", false)?)?;
+            println!(
+                "Sync file from {} at {}.",
+                bundle.device,
+                bundle
+                    .created
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+            );
+            let ssh_dir = paths::ssh_dir().context("no home directory")?;
+            let mut snippets = Snippets::load_default()?;
+            if dry_run {
+                let mut scratch_store = store.clone();
+                let mut scratch_snips = snippets.clone();
+                let scratch = std::env::temp_dir().join(format!(
+                    "termirustin-dry-run-{}",
+                    crypto::to_hex(&crypto::random::<8>())
+                ));
+                // Keys are "written" to a throwaway directory; copy the real
+                // ones in so conflicts are reported correctly.
+                std::fs::create_dir_all(&scratch)?;
+                for k in &bundle.keys {
+                    let real = ssh_dir.join(&k.file_name);
+                    if real.exists() {
+                        let _ = std::fs::copy(&real, scratch.join(&k.file_name));
+                    }
+                }
+                let report = sync::merge(bundle, &mut scratch_store, &mut scratch_snips, &scratch);
+                let _ = std::fs::remove_dir_all(&scratch);
+                print_sync_report(&report?, true);
+            } else {
+                std::fs::create_dir_all(&ssh_dir)?;
+                let report = sync::merge(bundle, store, &mut snippets, &ssh_dir)?;
+                store.save()?;
+                snippets.save()?;
+                print_sync_report(&report, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_sync_report(r: &sync::Report, dry_run: bool) {
+    let would = if dry_run { "would be " } else { "" };
+    println!(
+        "Connections: {} {would}added, {} {would}updated, {} unchanged.",
+        r.added.len(),
+        r.updated.len(),
+        r.unchanged
+    );
+    for n in &r.added {
+        println!("  + {n}");
+    }
+    for n in &r.updated {
+        println!("  ~ {n}");
+    }
+    println!("Snippets: {} {would}merged.", r.snippets);
+    if !dry_run {
+        for k in &r.keys_written {
+            println!("Key written: {}", k.display());
+        }
+        for (name, p) in &r.keys_renamed {
+            println!(
+                "Key {name} differs from your local one; the synced key is at {}.",
+                p.display()
+            );
+        }
+    } else {
+        println!(
+            "Keys: {} new, {} conflicting with local keys.",
+            r.keys_written.len(),
+            r.keys_renamed.len()
+        );
+    }
 }
 
 async fn agent_cmd(store: &mut Store, action: AgentCmd) -> Result<()> {

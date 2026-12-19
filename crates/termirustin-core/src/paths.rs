@@ -4,7 +4,7 @@
 //! and portable installs); otherwise the platform's standard config and data
 //! directories are used.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -63,4 +63,40 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 /// `~/.ssh`.
 pub fn ssh_dir() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".ssh"))
+}
+
+fn make_parent(path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Create a new file readable only by its owner (mode 0600 on unix).
+/// Fails if the file already exists.
+#[cfg(unix)]
+pub fn create_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    make_parent(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(data)?;
+    Ok(())
+}
+
+/// Create a new file; fails if it already exists.
+#[cfg(not(unix))]
+pub fn create_private(path: &Path, data: &[u8]) -> Result<()> {
+    make_parent(path)?;
+    if path.exists() {
+        anyhow::bail!("{} already exists", path.display());
+    }
+    std::fs::write(path, data).with_context(|| format!("creating {}", path.display()))
 }
