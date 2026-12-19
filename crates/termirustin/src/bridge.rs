@@ -1,0 +1,442 @@
+//! Agent Bridge: an MCP server (JSON-RPC 2.0 over stdio) that lets AI agents
+//! such as Claude Code or Codex work on your servers, under these rules:
+//!
+//! * An agent sees and uses only connections you marked with
+//!   `termirustin agent allow <name>` (off by default, revocable).
+//! * Passwords and private keys never reach the agent. The bridge logs in
+//!   with your ssh-agent or unencrypted default keys and never prompts.
+//! * Only hosts already in `known_hosts` are accepted.
+//! * Every call, allowed or refused, is appended to the audit log
+//!   (`termirustin agent log`).
+//! * `--read-only` removes the `run_command` tool.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+use termirustin_core::ssh::{ConnectOptions, NoPrompt};
+use termirustin_core::{
+    HostKeyPolicy, SshSession, Store, audit, authlog, docker, monitor, paths, sftp,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_OUTPUT: usize = 100 * 1024;
+
+pub struct Bridge {
+    read_only: bool,
+    agent: String,
+    sessions: HashMap<String, Arc<SshSession>>,
+    audit_path: std::path::PathBuf,
+}
+
+impl Bridge {
+    pub fn new(read_only: bool) -> Result<Self> {
+        Ok(Self {
+            read_only,
+            agent: "unknown-agent".into(),
+            sessions: HashMap::new(),
+            audit_path: paths::agent_audit_log()?,
+        })
+    }
+
+    pub async fn serve_stdio(mut self) -> Result<()> {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        let mut stdout = tokio::io::stdout();
+        eprintln!(
+            "termirustin agent bridge ready{}",
+            if self.read_only { " (read-only)" } else { "" }
+        );
+        while let Some(line) = lines.next_line().await? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let reply = match serde_json::from_str::<Value>(&line) {
+                Ok(msg) => self.handle(msg).await,
+                Err(e) => Some(error_response(
+                    Value::Null,
+                    -32700,
+                    &format!("parse error: {e}"),
+                )),
+            };
+            if let Some(reply) = reply {
+                stdout
+                    .write_all(serde_json::to_string(&reply)?.as_bytes())
+                    .await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle one JSON-RPC message. Notifications get no reply.
+    pub async fn handle(&mut self, msg: Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(json!({}));
+        let id = id?; // notifications (initialized, cancelled, …) need no answer
+
+        let result = match method {
+            "initialize" => Ok(self.initialize(&params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": self.tools() })),
+            "tools/call" => Ok(self.call_tool(&params).await),
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+        Some(match result {
+            Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+            Err((code, m)) => error_response(id, code, &m),
+        })
+    }
+
+    fn initialize(&mut self, params: &Value) -> Value {
+        if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+            self.agent = name.chars().filter(|c| !c.is_control()).take(64).collect();
+        }
+        let requested = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let version = if SUPPORTED_VERSIONS.contains(&requested) {
+            requested
+        } else {
+            SUPPORTED_VERSIONS[0]
+        };
+        json!({
+            "protocolVersion": version,
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "termirustin", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": "Tools to inspect and operate the user's SSH servers. Only connections the user \
+                allowed are listed; call list_connections first. Every call is logged and shown to the user. \
+                Prefer read-only tools; explain destructive commands before running them."
+        })
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        let conn =
+            json!({ "type": "string", "description": "Connection name from list_connections" });
+        let mut tools = vec![
+            tool(
+                "list_connections",
+                "List the SSH connections the user allowed agents to use.",
+                json!({}),
+                vec![],
+            ),
+            tool(
+                "server_metrics",
+                "CPU, memory, swap, disk, load and network rates of a Linux server (two samples, 1 s apart).",
+                json!({ "connection": conn }),
+                vec!["connection"],
+            ),
+            tool(
+                "list_directory",
+                "List a remote directory over SFTP.",
+                json!({ "connection": conn, "path": { "type": "string", "description": "Remote path; default is the home directory" } }),
+                vec!["connection"],
+            ),
+            tool(
+                "read_file",
+                "Read the beginning of a remote text file over SFTP.",
+                json!({ "connection": conn, "path": { "type": "string" }, "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576, "default": 65536 } }),
+                vec!["connection", "path"],
+            ),
+            tool(
+                "docker_containers",
+                "List Docker containers (all states) with image, status, ports and Compose project.",
+                json!({ "connection": conn }),
+                vec!["connection"],
+            ),
+            tool(
+                "ssh_security_audit",
+                "Read-only analysis of the server's SSH auth log: failing IPs and likely successful brute-force logins. Needs log read permission.",
+                json!({ "connection": conn, "threshold": { "type": "integer", "minimum": 1, "default": 5 } }),
+                vec!["connection"],
+            ),
+        ];
+        if !self.read_only {
+            tools.push(tool("run_command", "Run a shell command on the server and return stdout, stderr and exit status. Logged and visible to the user.",
+                json!({ "connection": conn, "command": { "type": "string" }, "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 60 } }),
+                vec!["connection", "command"]));
+        }
+        tools
+    }
+
+    async fn call_tool(&mut self, params: &Value) -> Value {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        let connection = args
+            .get("connection")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut entry = audit::Entry::new(&self.agent, &name, connection.as_deref(), args.clone());
+        let started = Instant::now();
+
+        let outcome = self.dispatch(&name, &args, &mut entry).await;
+        entry.outcome = match &outcome {
+            Ok(_) => format!("ok ({} ms)", started.elapsed().as_millis()),
+            Err(e) => format!("error: {e:#}"),
+        };
+        if let Err(e) = audit::append(&self.audit_path, &entry) {
+            eprintln!("could not write audit log: {e:#}");
+        }
+        eprintln!(
+            "[{}] {} {} → {}",
+            self.agent,
+            name,
+            connection.unwrap_or_default(),
+            entry.outcome
+        );
+
+        match outcome {
+            Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+            Err(e) => {
+                json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true })
+            }
+        }
+    }
+
+    async fn dispatch(
+        &mut self,
+        name: &str,
+        args: &Value,
+        entry: &mut audit::Entry,
+    ) -> Result<String> {
+        match name {
+            "list_connections" => {
+                let store = Store::load_default()?;
+                let list: Vec<Value> = store
+                    .search("")
+                    .into_iter()
+                    .filter(|c| c.agent_allowed)
+                    .map(|c| json!({ "name": c.name, "destination": c.destination(), "group": c.group, "tags": c.tags, "notes": c.notes }))
+                    .collect();
+                Ok(serde_json::to_string_pretty(&list)?)
+            }
+            "run_command" if !self.read_only => {
+                let command = str_arg(args, "command")?;
+                let timeout = args
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60)
+                    .clamp(1, 3600);
+                let s = self.session(args).await?;
+                let out = s
+                    .exec_timeout(command, Duration::from_secs(timeout))
+                    .await?;
+                entry.exit_status = out.exit_status;
+                Ok(format!(
+                    "exit status: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                    out.exit_status.map_or("unknown".into(), |c| c.to_string()),
+                    truncate(&out.stdout_str()),
+                    truncate(&out.stderr_str())
+                ))
+            }
+            "server_metrics" => {
+                let s = self.session(args).await?;
+                let a = monitor::sample(&s).await?;
+                let t = Instant::now();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let b = monitor::sample(&s).await?;
+                let m = monitor::Metrics::between(Some(&a), &b, t.elapsed().as_secs_f64());
+                Ok(serde_json::to_string_pretty(&json!({
+                    "hostname": m.hostname, "cpus": m.cpus, "cpu_percent": round1(m.cpu_percent),
+                    "memory": { "used_bytes": m.mem_used_kb * 1024, "total_bytes": m.mem_total_kb * 1024, "percent": round1(m.mem_percent) },
+                    "swap_percent": round1(m.swap_percent),
+                    "disk_root": { "used_bytes": m.disk_used_kb * 1024, "total_bytes": m.disk_total_kb * 1024, "percent": round1(m.disk_percent) },
+                    "load": m.load, "uptime_seconds": m.uptime_secs as u64,
+                    "network": { "rx_bytes_per_sec": m.rx_bytes_per_sec as u64, "tx_bytes_per_sec": m.tx_bytes_per_sec as u64 }
+                }))?)
+            }
+            "list_directory" => {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                let s = self.session(args).await?;
+                let client = s.sftp().await?;
+                let entries = sftp::list(&client, path).await?;
+                Ok(serde_json::to_string_pretty(&entries)?)
+            }
+            "read_file" => {
+                let path = str_arg(args, "path")?;
+                let max = args
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(65536)
+                    .clamp(1, 1 << 20) as usize;
+                let s = self.session(args).await?;
+                let client = s.sftp().await?;
+                let (data, truncated) = sftp::read_prefix(&client, path, max).await?;
+                let mut text = String::from_utf8_lossy(&data).into_owned();
+                if truncated {
+                    text.push_str(&format!("\n[truncated at {max} bytes]"));
+                }
+                Ok(text)
+            }
+            "docker_containers" => {
+                let s = self.session(args).await?;
+                let out = s.exec(docker::PS_COMMAND).await?;
+                if !out.success() {
+                    bail!("docker ps failed: {}", out.stderr_str().trim());
+                }
+                Ok(serde_json::to_string_pretty(&docker::parse_ps(
+                    &out.stdout_str(),
+                ))?)
+            }
+            "ssh_security_audit" => {
+                let threshold = args
+                    .get("threshold")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .max(1) as u32;
+                let s = self.session(args).await?;
+                let out = s.exec(authlog::LOG_COMMAND).await?;
+                let log = out.stdout_str();
+                if log.trim().is_empty() {
+                    bail!(
+                        "no SSH log lines could be read (the user may need root or the adm/systemd-journal group)"
+                    );
+                }
+                Ok(serde_json::to_string_pretty(&authlog::analyze(
+                    &log, threshold,
+                ))?)
+            }
+            _ => bail!("unknown tool: {name}"),
+        }
+    }
+
+    /// Open (or reuse) the session for the `connection` argument, enforcing
+    /// the user's allow-list on every call so a revoke takes effect at once.
+    async fn session(&mut self, args: &Value) -> Result<Arc<SshSession>> {
+        let name = str_arg(args, "connection")?;
+        let store = Store::load_default()?;
+        let conn = store
+            .get(name)
+            .filter(|c| c.agent_allowed)
+            .ok_or_else(|| anyhow!("connection '{name}' does not exist or the user has not allowed agents to use it"))?
+            .clone();
+        if let Some(s) = self.sessions.get(name) {
+            return Ok(s.clone());
+        }
+        let opts = ConnectOptions {
+            host_key_policy: HostKeyPolicy::Strict,
+            ..Default::default()
+        };
+        let session =
+            Arc::new(SshSession::connect(&conn, &store, &opts, Arc::new(NoPrompt)).await?);
+        self.sessions.insert(name.to_string(), session.clone());
+        Ok(session)
+    }
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: Vec<&str>) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": properties, "required": required, "additionalProperties": false }
+    })
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing string argument '{key}'"))
+}
+
+fn truncate(s: &str) -> String {
+    if s.len() <= MAX_OUTPUT {
+        return s.to_string();
+    }
+    let mut end = MAX_OUTPUT;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[output truncated: {} bytes total]", &s[..end], s.len())
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn error_response(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bridge(read_only: bool) -> Bridge {
+        Bridge {
+            read_only,
+            agent: "test".into(),
+            sessions: HashMap::new(),
+            audit_path: std::env::temp_dir().join("trs-bridge-test.jsonl"),
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_and_tool_list() {
+        let mut b = bridge(false);
+        let r = b
+            .handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1"}}}))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(b.agent, "claude-code");
+        assert!(
+            b.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await
+                .is_none()
+        );
+
+        let r = b
+            .handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .await
+            .unwrap();
+        let names: Vec<_> = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"run_command".to_string()));
+
+        let mut ro = bridge(true);
+        let r = ro
+            .handle(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+            .await
+            .unwrap();
+        assert!(
+            !r["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "run_command")
+        );
+        let r = ro
+            .handle(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_command","arguments":{"connection":"x","command":"id"}}}))
+            .await
+            .unwrap();
+        assert_eq!(
+            r["result"]["isError"], true,
+            "read-only bridge refuses run_command"
+        );
+
+        let r = b
+            .handle(json!({"jsonrpc":"2.0","id":5,"method":"nope"}))
+            .await
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn truncates_on_char_boundary() {
+        let s = "é".repeat(MAX_OUTPUT);
+        assert!(truncate(&s).contains("[output truncated"));
+    }
+}

@@ -1,0 +1,320 @@
+//! Live server metrics from `/proc`, read over one SSH command per sample.
+//!
+//! CPU usage and network rates need two samples: take one with
+//! [`Snapshot::parse`], wait, take another, then call [`Metrics::between`].
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result};
+
+/// One remote command that prints everything a snapshot needs, separated by
+/// marker lines. It only reads files and runs `df`, `nproc` and `hostname`.
+pub const SNAPSHOT_COMMAND: &str = "LC_ALL=C; \
+echo '@@stat'; head -n1 /proc/stat; \
+echo '@@meminfo'; cat /proc/meminfo; \
+echo '@@loadavg'; cat /proc/loadavg; \
+echo '@@netdev'; cat /proc/net/dev; \
+echo '@@uptime'; cat /proc/uptime; \
+echo '@@nproc'; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN; \
+echo '@@df'; df -Pk / | tail -n1; \
+echo '@@hostname'; hostname; \
+echo '@@end'";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CpuTimes {
+    pub busy: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetCounters {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub hostname: String,
+    pub cpu: CpuTimes,
+    pub cpus: u32,
+    pub mem_total_kb: u64,
+    pub mem_available_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+    pub load: [f64; 3],
+    pub uptime_secs: f64,
+    pub disk_total_kb: u64,
+    pub disk_used_kb: u64,
+    /// Per interface, loopback excluded.
+    pub net: BTreeMap<String, NetCounters>,
+}
+
+impl Snapshot {
+    pub fn parse(output: &str) -> Result<Self> {
+        let sections = split_sections(output);
+        let get = |name: &str| sections.get(name).map(String::as_str).unwrap_or("");
+        let mut s = Snapshot::default();
+
+        // cpu  user nice system idle iowait irq softirq steal guest guest_nice
+        let cpu_line = get("stat").lines().next().context("missing /proc/stat")?;
+        let fields: Vec<u64> = cpu_line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if fields.len() < 4 {
+            anyhow::bail!("unexpected /proc/stat line: {cpu_line}");
+        }
+        // guest time is already counted in user; count the first 8 fields only.
+        let total: u64 = fields.iter().take(8).sum();
+        let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+        s.cpu = CpuTimes {
+            busy: total - idle,
+            total,
+        };
+
+        for line in get("meminfo").lines() {
+            let mut it = line.split_whitespace();
+            let (Some(key), Some(val)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let val: u64 = val.parse().unwrap_or(0);
+            match key {
+                "MemTotal:" => s.mem_total_kb = val,
+                "MemAvailable:" => s.mem_available_kb = val,
+                "SwapTotal:" => s.swap_total_kb = val,
+                "SwapFree:" => s.swap_free_kb = val,
+                _ => {}
+            }
+        }
+
+        let load: Vec<f64> = get("loadavg")
+            .split_whitespace()
+            .take(3)
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if load.len() == 3 {
+            s.load = [load[0], load[1], load[2]];
+        }
+
+        for line in get("netdev").lines().skip(2) {
+            let Some((iface, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let iface = iface.trim();
+            if iface == "lo" {
+                continue;
+            }
+            let nums: Vec<u64> = rest
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            if nums.len() >= 9 {
+                s.net.insert(
+                    iface.to_string(),
+                    NetCounters {
+                        rx_bytes: nums[0],
+                        tx_bytes: nums[8],
+                    },
+                );
+            }
+        }
+
+        s.uptime_secs = get("uptime")
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        s.cpus = get("nproc").trim().parse().unwrap_or(1);
+
+        // Filesystem 1024-blocks Used Available Capacity Mounted
+        let df: Vec<&str> = get("df").split_whitespace().collect();
+        if df.len() >= 4 {
+            s.disk_total_kb = df[1].parse().unwrap_or(0);
+            s.disk_used_kb = df[2].parse().unwrap_or(0);
+        }
+        s.hostname = get("hostname").trim().to_string();
+        Ok(s)
+    }
+
+    pub fn mem_used_kb(&self) -> u64 {
+        self.mem_total_kb.saturating_sub(self.mem_available_kb)
+    }
+}
+
+fn split_sections(output: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in output.lines() {
+        if let Some(name) = line.strip_prefix("@@") {
+            current = Some(name.trim().to_string());
+            continue;
+        }
+        if let Some(name) = &current {
+            let entry: &mut String = map.entry(name.clone()).or_default();
+            entry.push_str(line);
+            entry.push('\n');
+        }
+    }
+    map
+}
+
+/// Rates and percentages derived from two snapshots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Metrics {
+    pub hostname: String,
+    pub cpu_percent: f64,
+    pub cpus: u32,
+    pub mem_percent: f64,
+    pub mem_used_kb: u64,
+    pub mem_total_kb: u64,
+    pub swap_percent: f64,
+    pub disk_percent: f64,
+    pub disk_used_kb: u64,
+    pub disk_total_kb: u64,
+    pub load: [f64; 3],
+    pub uptime_secs: f64,
+    pub rx_bytes_per_sec: f64,
+    pub tx_bytes_per_sec: f64,
+    pub rx_total: u64,
+    pub tx_total: u64,
+}
+
+fn pct(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+impl Metrics {
+    /// Metrics for `cur`, with rates measured since `prev` over `secs` seconds.
+    /// With no previous sample, CPU is averaged since boot and rates are zero.
+    pub fn between(prev: Option<&Snapshot>, cur: &Snapshot, secs: f64) -> Self {
+        let (busy, total) = match prev {
+            Some(p) if cur.cpu.total > p.cpu.total => (
+                cur.cpu.busy.saturating_sub(p.cpu.busy),
+                cur.cpu.total - p.cpu.total,
+            ),
+            _ => (cur.cpu.busy, cur.cpu.total),
+        };
+        let rx_total: u64 = cur.net.values().map(|n| n.rx_bytes).sum();
+        let tx_total: u64 = cur.net.values().map(|n| n.tx_bytes).sum();
+        let (rx_rate, tx_rate) = match prev {
+            Some(p) if secs > 0.0 => {
+                let prx: u64 = p.net.values().map(|n| n.rx_bytes).sum();
+                let ptx: u64 = p.net.values().map(|n| n.tx_bytes).sum();
+                (
+                    rx_total.saturating_sub(prx) as f64 / secs,
+                    tx_total.saturating_sub(ptx) as f64 / secs,
+                )
+            }
+            _ => (0.0, 0.0),
+        };
+        Metrics {
+            hostname: cur.hostname.clone(),
+            cpu_percent: pct(busy, total),
+            cpus: cur.cpus,
+            mem_percent: pct(cur.mem_used_kb(), cur.mem_total_kb),
+            mem_used_kb: cur.mem_used_kb(),
+            mem_total_kb: cur.mem_total_kb,
+            swap_percent: pct(
+                cur.swap_total_kb.saturating_sub(cur.swap_free_kb),
+                cur.swap_total_kb,
+            ),
+            disk_percent: pct(cur.disk_used_kb, cur.disk_total_kb),
+            disk_used_kb: cur.disk_used_kb,
+            disk_total_kb: cur.disk_total_kb,
+            load: cur.load,
+            uptime_secs: cur.uptime_secs,
+            rx_bytes_per_sec: rx_rate,
+            tx_bytes_per_sec: tx_rate,
+            rx_total,
+            tx_total,
+        }
+    }
+}
+
+/// Take one snapshot over an SSH session.
+pub async fn sample(session: &crate::SshSession) -> Result<Snapshot> {
+    let out = session.exec(SNAPSHOT_COMMAND).await?;
+    Snapshot::parse(&out.stdout_str()).context("the server does not look like Linux (no /proc)")
+}
+
+/// `1536` → `1.5 KiB`.
+pub fn human_bytes(bytes: f64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = bytes;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{v:.0} {}", UNITS[i])
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+/// `93784` → `1d 2h 3m`.
+pub fn human_duration(secs: f64) -> String {
+    let s = secs as u64;
+    let (d, h, m) = (s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_output(user: u64, idle: u64, rx: u64, tx: u64) -> String {
+        format!(
+            "@@stat\ncpu  {user} 0 100 {idle} 50 0 0 0 0 0\n\
+@@meminfo\nMemTotal:       8000000 kB\nMemFree:  1000000 kB\nMemAvailable:   6000000 kB\nSwapTotal: 1000 kB\nSwapFree: 250 kB\n\
+@@loadavg\n0.50 0.40 0.30 1/200 1234\n\
+@@netdev\nInter-|   Receive |  Transmit\n face |bytes packets\n    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  eth0: {rx} 10 0 0 0 0 0 0 {tx} 5 0 0 0 0 0 0\n\
+@@uptime\n93784.12 1000.0\n@@nproc\n4\n\
+@@df\n/dev/sda1 100000000 25000000 75000000 25% /\n@@hostname\nweb-1\n@@end\n"
+        )
+    }
+
+    #[test]
+    fn parse_and_rates() {
+        let a = Snapshot::parse(&sample_output(1000, 8850, 1_000, 2_000)).unwrap();
+        assert_eq!(a.hostname, "web-1");
+        assert_eq!(a.cpus, 4);
+        assert_eq!(a.load, [0.5, 0.4, 0.3]);
+        assert_eq!(a.net.len(), 1, "loopback excluded");
+        assert_eq!(a.mem_used_kb(), 2_000_000);
+
+        let b = Snapshot::parse(&sample_output(1500, 9350, 11_000, 4_000)).unwrap();
+        let m = Metrics::between(Some(&a), &b, 2.0);
+        // 500 busy out of 1000 total since the last sample.
+        assert!((m.cpu_percent - 50.0).abs() < 1e-9);
+        assert!((m.mem_percent - 25.0).abs() < 1e-9);
+        assert!((m.swap_percent - 75.0).abs() < 1e-9);
+        assert!((m.disk_percent - 25.0).abs() < 1e-9);
+        assert_eq!(m.rx_bytes_per_sec, 5_000.0);
+        assert_eq!(m.tx_bytes_per_sec, 1_000.0);
+    }
+
+    #[test]
+    fn rejects_non_linux() {
+        assert!(Snapshot::parse("@@stat\n@@end\n").is_err());
+    }
+
+    #[test]
+    fn humanize() {
+        assert_eq!(human_bytes(1536.0), "1.5 KiB");
+        assert_eq!(human_bytes(12.0), "12 B");
+        assert_eq!(human_duration(93784.0), "1d 2h 3m");
+    }
+}

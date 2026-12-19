@@ -1,0 +1,276 @@
+//! Live server dashboard: CPU, memory, swap, disk, load and network.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::DefaultTerminal;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline};
+use termirustin_core::SshSession;
+use termirustin_core::monitor::{self, Metrics, human_bytes, human_duration};
+use tokio::sync::mpsc;
+
+const HISTORY: usize = 120;
+
+enum Update {
+    Metrics(Metrics),
+    Error(String),
+}
+
+/// Show the dashboard until the user presses q or Esc.
+pub async fn run(
+    terminal: &mut DefaultTerminal,
+    session: Arc<SshSession>,
+    title: &str,
+    interval: Duration,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(8);
+    let sampler = tokio::spawn(async move {
+        let mut prev: Option<(monitor::Snapshot, Instant)> = None;
+        loop {
+            let update = match monitor::sample(&session).await {
+                Ok(snap) => {
+                    let now = Instant::now();
+                    let m = match &prev {
+                        Some((p, t)) => {
+                            Metrics::between(Some(p), &snap, now.duration_since(*t).as_secs_f64())
+                        }
+                        None => Metrics::between(None, &snap, 0.0),
+                    };
+                    prev = Some((snap, now));
+                    Update::Metrics(m)
+                }
+                Err(e) => Update::Error(format!("{e:#}")),
+            };
+            if tx.send(update).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
+
+    let mut latest: Option<Metrics> = None;
+    let mut error: Option<String> = None;
+    let mut cpu_hist: VecDeque<u64> = VecDeque::with_capacity(HISTORY);
+    let mut rx_hist: VecDeque<u64> = VecDeque::with_capacity(HISTORY);
+    let mut tx_hist: VecDeque<u64> = VecDeque::with_capacity(HISTORY);
+
+    let result = loop {
+        while let Ok(u) = rx.try_recv() {
+            match u {
+                Update::Metrics(m) => {
+                    push(&mut cpu_hist, m.cpu_percent.round() as u64);
+                    push(&mut rx_hist, m.rx_bytes_per_sec as u64);
+                    push(&mut tx_hist, m.tx_bytes_per_sec as u64);
+                    latest = Some(m);
+                    error = None;
+                }
+                Update::Error(e) => error = Some(e),
+            }
+        }
+        if let Err(e) = terminal.draw(|f| {
+            draw(
+                f,
+                title,
+                latest.as_ref(),
+                error.as_deref(),
+                &cpu_hist,
+                &rx_hist,
+                &tx_hist,
+            )
+        }) {
+            break Err(e.into());
+        }
+        if event::poll(Duration::from_millis(150))?
+            && let Event::Key(k) = event::read()?
+            && k.kind == KeyEventKind::Press
+            && matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
+        {
+            break Ok(());
+        }
+    };
+    sampler.abort();
+    result
+}
+
+fn push(h: &mut VecDeque<u64>, v: u64) {
+    if h.len() == HISTORY {
+        h.pop_front();
+    }
+    h.push_back(v);
+}
+
+fn level_color(p: f64) -> Color {
+    if p >= 90.0 {
+        Color::Red
+    } else if p >= 70.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+fn gauge<'a>(title: &'a str, pct: f64, label: String) -> Gauge<'a> {
+    Gauge::default()
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .gauge_style(Style::default().fg(level_color(pct)))
+        .ratio((pct / 100.0).clamp(0.0, 1.0))
+        .label(label)
+}
+
+fn draw(
+    f: &mut ratatui::Frame,
+    title: &str,
+    m: Option<&Metrics>,
+    error: Option<&str>,
+    cpu: &VecDeque<u64>,
+    rx: &VecDeque<u64>,
+    tx: &VecDeque<u64>,
+) {
+    let area = f.area();
+    let [header, gauges, charts, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(6),
+        Constraint::Min(6),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let head = match m {
+        Some(m) => format!(
+            " {title} — {}  ·  {} CPUs  ·  load {:.2} {:.2} {:.2}  ·  up {}",
+            m.hostname,
+            m.cpus,
+            m.load[0],
+            m.load[1],
+            m.load[2],
+            human_duration(m.uptime_secs)
+        ),
+        None => format!(" {title} — collecting…"),
+    };
+    f.render_widget(
+        Paragraph::new(head).style(
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .fg(Color::Cyan),
+        ),
+        header,
+    );
+
+    let Some(m) = m else {
+        if let Some(e) = error {
+            f.render_widget(Paragraph::new(e.to_string()).red(), gauges);
+        }
+        return;
+    };
+
+    let [g1, g2] = Layout::vertical([Constraint::Length(3), Constraint::Length(3)]).areas(gauges);
+    let [cpu_a, mem_a] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(g1);
+    let [swap_a, disk_a] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(g2);
+    f.render_widget(
+        gauge("CPU", m.cpu_percent, format!("{:.1}%", m.cpu_percent)),
+        cpu_a,
+    );
+    f.render_widget(
+        gauge(
+            "Memory",
+            m.mem_percent,
+            format!(
+                "{} / {} ({:.0}%)",
+                human_bytes(m.mem_used_kb as f64 * 1024.0),
+                human_bytes(m.mem_total_kb as f64 * 1024.0),
+                m.mem_percent
+            ),
+        ),
+        mem_a,
+    );
+    f.render_widget(
+        gauge("Swap", m.swap_percent, format!("{:.0}%", m.swap_percent)),
+        swap_a,
+    );
+    f.render_widget(
+        gauge(
+            "Disk /",
+            m.disk_percent,
+            format!(
+                "{} / {} ({:.0}%)",
+                human_bytes(m.disk_used_kb as f64 * 1024.0),
+                human_bytes(m.disk_total_kb as f64 * 1024.0),
+                m.disk_percent
+            ),
+        ),
+        disk_a,
+    );
+
+    let [cpu_chart, net_chart] =
+        Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(charts);
+    sparkline(f, cpu_chart, "CPU % history", cpu, Color::Green, Some(100));
+    let [rx_a, tx_a] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .areas(net_chart);
+    sparkline(
+        f,
+        rx_a,
+        &format!(
+            "↓ RX {}/s  (total {})",
+            human_bytes(m.rx_bytes_per_sec),
+            human_bytes(m.rx_total as f64)
+        ),
+        rx,
+        Color::Blue,
+        None,
+    );
+    sparkline(
+        f,
+        tx_a,
+        &format!(
+            "↑ TX {}/s  (total {})",
+            human_bytes(m.tx_bytes_per_sec),
+            human_bytes(m.tx_total as f64)
+        ),
+        tx,
+        Color::Magenta,
+        None,
+    );
+
+    let mut spans = vec![Span::raw(" q/Esc back")];
+    if let Some(e) = error {
+        spans.push(Span::styled(
+            format!("  ·  last sample failed: {e}"),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).dim(), footer);
+}
+
+fn sparkline(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    title: &str,
+    data: &VecDeque<u64>,
+    color: Color,
+    max: Option<u64>,
+) {
+    // Show the most recent samples that fit the width.
+    let width = area.width.saturating_sub(2) as usize;
+    let skip = data.len().saturating_sub(width);
+    let values: Vec<u64> = data.iter().skip(skip).copied().collect();
+    let mut s = Sparkline::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title.to_string()),
+        )
+        .data(&values)
+        .style(Style::default().fg(color));
+    if let Some(max) = max {
+        s = s.max(max);
+    }
+    f.render_widget(s, area);
+}

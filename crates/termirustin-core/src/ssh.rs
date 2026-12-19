@@ -1,0 +1,529 @@
+//! SSH connections built on `russh`.
+//!
+//! * Host keys are checked against `~/.ssh/known_hosts`. An unknown key is
+//!   accepted only if the [`Prompter`] confirms it (or the policy says so),
+//!   and a changed key is always refused.
+//! * Authentication tries, in order: the ssh-agent, the profile's identity
+//!   file (or the default keys in `~/.ssh`), then a password from the prompter.
+//! * Jump hosts (`ProxyJump`) are tunnelled through `direct-tcpip` channels.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use russh::client::{self, Handle};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{ChannelMsg, Disconnect};
+
+use crate::paths;
+use crate::profile::{Connection, Store};
+
+/// Questions the SSH layer may need to ask the person at the keyboard.
+pub trait Prompter: Send + Sync {
+    /// Ask for a secret (password or key passphrase). `None` cancels.
+    fn secret(&self, prompt: &str) -> Option<String>;
+    /// Ask whether to trust a host key seen for the first time.
+    fn confirm_host_key(&self, host: &str, port: u16, algorithm: &str, fingerprint: &str) -> bool;
+}
+
+/// A prompter for non-interactive use (the Agent Bridge, scripts): it never
+/// supplies a password and never trusts an unknown host.
+pub struct NoPrompt;
+
+impl Prompter for NoPrompt {
+    fn secret(&self, _prompt: &str) -> Option<String> {
+        None
+    }
+    fn confirm_host_key(&self, _: &str, _: u16, _: &str, _: &str) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyPolicy {
+    /// Ask the prompter about unknown keys (default).
+    Ask,
+    /// Trust and record unknown keys without asking (like
+    /// `StrictHostKeyChecking=accept-new`). Changed keys are still refused.
+    AcceptNew,
+    /// Refuse any key not already in known_hosts.
+    Strict,
+}
+
+#[derive(Clone)]
+pub struct ConnectOptions {
+    pub known_hosts: PathBuf,
+    pub host_key_policy: HostKeyPolicy,
+    pub use_agent: bool,
+    pub connect_timeout: Duration,
+    pub keepalive: Duration,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            known_hosts: paths::ssh_dir()
+                .map(|d| d.join("known_hosts"))
+                .unwrap_or_else(|| PathBuf::from("known_hosts")),
+            host_key_policy: HostKeyPolicy::Ask,
+            use_agent: true,
+            connect_timeout: Duration::from_secs(15),
+            keepalive: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Output of a remote command.
+#[derive(Debug, Clone, Default)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_status: Option<u32>,
+}
+
+impl ExecOutput {
+    pub fn stdout_str(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn stderr_str(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+    pub fn success(&self) -> bool {
+        self.exit_status == Some(0)
+    }
+}
+
+struct Handler {
+    host: String,
+    port: u16,
+    known_hosts: PathBuf,
+    policy: HostKeyPolicy,
+    prompter: Arc<dyn Prompter>,
+    /// Why the host key was refused, reported after the handshake fails.
+    rejection: Arc<Mutex<Option<String>>>,
+}
+
+impl client::Handler for Handler {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key = key.public_key();
+        let verdict = verify_host_key(
+            &self.host,
+            self.port,
+            &key,
+            &self.known_hosts,
+            self.policy,
+            self.prompter.as_ref(),
+        );
+        match verdict {
+            Ok(()) => Ok(true),
+            Err(reason) => {
+                *self.rejection.lock().unwrap() = Some(reason);
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// SHA-256 fingerprint as printed by `ssh-keygen -lf`.
+pub fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+fn verify_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    known_hosts: &Path,
+    policy: HostKeyPolicy,
+    prompter: &dyn Prompter,
+) -> std::result::Result<(), String> {
+    let fp = fingerprint(key);
+    match russh::keys::check_known_hosts_path(host, port, key, known_hosts) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(russh::keys::Error::KeyChanged { line }) => {
+            return Err(format!(
+                "HOST KEY CHANGED for {host}:{port} (known_hosts line {line}); new key {fp}. \
+                 This could be a man-in-the-middle attack. Remove the old entry only if you \
+                 know the server was reinstalled."
+            ));
+        }
+        // A missing known_hosts file just means the host is unknown.
+        Err(_) if !known_hosts.exists() => {}
+        Err(e) => return Err(format!("could not read {}: {e}", known_hosts.display())),
+    }
+    let trusted = match policy {
+        HostKeyPolicy::Strict => false,
+        HostKeyPolicy::AcceptNew => true,
+        HostKeyPolicy::Ask => prompter.confirm_host_key(host, port, key.algorithm().as_str(), &fp),
+    };
+    if !trusted {
+        return Err(format!("host key for {host}:{port} ({fp}) is not trusted"));
+    }
+    russh::keys::known_hosts::learn_known_hosts_path(host, port, key, known_hosts)
+        .map_err(|e| format!("could not record host key: {e}"))
+}
+
+/// An authenticated SSH connection.
+pub struct SshSession {
+    handle: Handle<Handler>,
+    /// Jump-host sessions that carry this one; kept alive as long as it is.
+    _jumps: Vec<SshSession>,
+    pub label: String,
+}
+
+impl SshSession {
+    /// Connect to a saved (or ad-hoc) connection, following its jump hosts.
+    pub async fn connect(
+        conn: &Connection,
+        store: &Store,
+        opts: &ConnectOptions,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<Self> {
+        let hops = resolve_jumps(conn, store)?;
+        let mut chain: Vec<SshSession> = Vec::new();
+        for hop in hops.iter().chain(std::iter::once(conn)) {
+            let session = match chain.last() {
+                None => Self::connect_direct(hop, opts, prompter.clone()).await?,
+                Some(prev) => Self::connect_via(prev, hop, opts, prompter.clone()).await?,
+            };
+            chain.push(session);
+        }
+        let mut last = chain.pop().expect("at least one hop");
+        last._jumps = chain;
+        Ok(last)
+    }
+
+    fn config(opts: &ConnectOptions) -> Arc<client::Config> {
+        Arc::new(client::Config {
+            keepalive_interval: Some(opts.keepalive),
+            keepalive_max: 3,
+            ..Default::default()
+        })
+    }
+
+    fn handler(
+        conn: &Connection,
+        opts: &ConnectOptions,
+        prompter: Arc<dyn Prompter>,
+    ) -> (Handler, Arc<Mutex<Option<String>>>) {
+        let rejection = Arc::new(Mutex::new(None));
+        (
+            Handler {
+                host: conn.host.clone(),
+                port: conn.port,
+                known_hosts: opts.known_hosts.clone(),
+                policy: opts.host_key_policy,
+                prompter,
+                rejection: rejection.clone(),
+            },
+            rejection,
+        )
+    }
+
+    async fn connect_direct(
+        conn: &Connection,
+        opts: &ConnectOptions,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<Self> {
+        let (handler, rejection) = Self::handler(conn, opts, prompter.clone());
+        let fut = client::connect(Self::config(opts), (conn.host.as_str(), conn.port), handler);
+        let handle = match tokio::time::timeout(opts.connect_timeout, fut).await {
+            Err(_) => bail!("timed out connecting to {}", conn.destination()),
+            Ok(Err(e)) => return Err(explain(e, &rejection, conn)),
+            Ok(Ok(h)) => h,
+        };
+        Self::finish(handle, conn, opts, prompter).await
+    }
+
+    async fn connect_via(
+        jump: &SshSession,
+        conn: &Connection,
+        opts: &ConnectOptions,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<Self> {
+        let channel = jump
+            .handle
+            .channel_open_direct_tcpip(conn.host.clone(), conn.port as u32, "127.0.0.1", 0)
+            .await
+            .with_context(|| {
+                format!(
+                    "{} could not open a tunnel to {}",
+                    jump.label,
+                    conn.destination()
+                )
+            })?;
+        let (handler, rejection) = Self::handler(conn, opts, prompter.clone());
+        let handle = client::connect_stream(Self::config(opts), channel.into_stream(), handler)
+            .await
+            .map_err(|e| explain(e, &rejection, conn))?;
+        Self::finish(handle, conn, opts, prompter).await
+    }
+
+    async fn finish(
+        mut handle: Handle<Handler>,
+        conn: &Connection,
+        opts: &ConnectOptions,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<Self> {
+        authenticate(&mut handle, conn, opts, prompter.as_ref()).await?;
+        Ok(Self {
+            handle,
+            _jumps: Vec::new(),
+            label: conn.destination(),
+        })
+    }
+
+    /// Run a command and collect its output.
+    pub async fn exec(&self, command: &str) -> Result<ExecOutput> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        let mut out = ExecOutput::default();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => out.exit_status = Some(exit_status),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run a command with a time limit.
+    pub async fn exec_timeout(&self, command: &str, limit: Duration) -> Result<ExecOutput> {
+        tokio::time::timeout(limit, self.exec(command))
+            .await
+            .map_err(|_| anyhow!("command timed out after {}s", limit.as_secs()))?
+    }
+
+    /// Open an interactive shell with a PTY of the given size.
+    pub async fn open_shell(
+        &self,
+        term: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<russh::Channel<client::Msg>> {
+        let channel = self.handle.channel_open_session().await?;
+        channel
+            .request_pty(true, term, cols, rows, 0, 0, &[])
+            .await?;
+        channel.request_shell(true).await?;
+        Ok(channel)
+    }
+
+    /// Open the SFTP subsystem.
+    pub async fn sftp(&self) -> Result<russh_sftp::client::SftpSession> {
+        let channel = self.handle.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .context("starting SFTP")
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.handle
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await?;
+        Ok(())
+    }
+}
+
+fn explain(
+    e: anyhow::Error,
+    rejection: &Mutex<Option<String>>,
+    conn: &Connection,
+) -> anyhow::Error {
+    match rejection.lock().unwrap().take() {
+        Some(reason) => anyhow!(reason),
+        None => e.context(format!("connecting to {}", conn.destination())),
+    }
+}
+
+/// Expand `proxy_jump` into the ordered list of hops before `conn`.
+pub fn resolve_jumps(conn: &Connection, store: &Store) -> Result<Vec<Connection>> {
+    let mut hops = Vec::new();
+    let mut seen = vec![conn.name.clone()];
+    collect_jumps(conn, store, &mut hops, &mut seen)?;
+    Ok(hops)
+}
+
+fn collect_jumps(
+    conn: &Connection,
+    store: &Store,
+    hops: &mut Vec<Connection>,
+    seen: &mut Vec<String>,
+) -> Result<()> {
+    let Some(spec) = conn.proxy_jump.as_deref() else {
+        return Ok(());
+    };
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if seen.iter().any(|s| s == part) {
+            bail!("jump host loop involving '{part}'");
+        }
+        seen.push(part.to_string());
+        let hop = match store.get(part) {
+            Some(saved) => {
+                // A saved jump host may itself go through other jump hosts.
+                collect_jumps(saved, store, hops, seen)?;
+                saved.clone()
+            }
+            None => Connection::parse_destination(part, &conn.user)?,
+        };
+        hops.push(hop);
+    }
+    Ok(())
+}
+
+fn default_key_paths() -> Vec<PathBuf> {
+    let Some(dir) = paths::ssh_dir() else {
+        return Vec::new();
+    };
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .iter()
+        .map(|n| dir.join(n))
+        .filter(|p| p.exists())
+        .collect()
+}
+
+async fn authenticate(
+    handle: &mut Handle<Handler>,
+    conn: &Connection,
+    opts: &ConnectOptions,
+    prompter: &dyn Prompter,
+) -> Result<()> {
+    let user = conn.user.as_str();
+
+    if opts.use_agent && try_agent(handle, user).await {
+        return Ok(());
+    }
+
+    let keys = match &conn.identity_file {
+        Some(p) => vec![p.clone()],
+        None => default_key_paths(),
+    };
+    let rsa_hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for path in keys {
+        let key = match load_key(&path, prompter) {
+            Ok(Some(k)) => k,
+            Ok(None) => continue,
+            Err(e) => {
+                if conn.identity_file.is_some() {
+                    return Err(e);
+                }
+                continue;
+            }
+        };
+        let res = handle
+            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash))
+            .await?;
+        if res.success() {
+            return Ok(());
+        }
+    }
+
+    for attempt in 0..3 {
+        let prompt = if attempt == 0 {
+            format!("Password for {}: ", conn.destination())
+        } else {
+            "Wrong password, try again: ".to_string()
+        };
+        let Some(password) = prompter.secret(&prompt) else {
+            break;
+        };
+        if handle
+            .authenticate_password(user, password)
+            .await?
+            .success()
+        {
+            return Ok(());
+        }
+    }
+    bail!("authentication failed for {}", conn.destination())
+}
+
+fn load_key(path: &Path, prompter: &dyn Prompter) -> Result<Option<russh::keys::PrivateKey>> {
+    match russh::keys::load_secret_key(path, None) {
+        Ok(k) => Ok(Some(k)),
+        Err(russh::keys::Error::KeyIsEncrypted) => {
+            let Some(pass) = prompter.secret(&format!("Passphrase for {}: ", path.display()))
+            else {
+                return Ok(None);
+            };
+            russh::keys::load_secret_key(path, Some(&pass))
+                .map(Some)
+                .with_context(|| format!("decrypting {}", path.display()))
+        }
+        Err(e) => Err(anyhow!("loading key {}: {e}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+async fn try_agent(handle: &mut Handle<Handler>, user: &str) -> bool {
+    let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await else {
+        return false;
+    };
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    let rsa_hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for id in identities {
+        let key = id.public_key().into_owned();
+        if let Ok(res) = handle
+            .authenticate_publickey_with(user, key, rsa_hash, &mut agent)
+            .await
+            && res.success()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+async fn try_agent(_handle: &mut Handle<Handler>, _user: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_resolution() {
+        let mut store = Store::default();
+        let mut bastion = Connection::new("bastion", "b.example.com", "jump");
+        bastion.proxy_jump = Some("edge".into());
+        store
+            .add(Connection::new("edge", "edge.example.com", "e"))
+            .unwrap();
+        store.add(bastion).unwrap();
+        let mut db = Connection::new("db", "10.0.0.9", "pg");
+        db.proxy_jump = Some("bastion, ops@10.0.0.1:2200".into());
+
+        let hops = resolve_jumps(&db, &store).unwrap();
+        let names: Vec<_> = hops.iter().map(|h| h.host.as_str()).collect();
+        assert_eq!(names, vec!["edge.example.com", "b.example.com", "10.0.0.1"]);
+        assert_eq!(hops[2].port, 2200);
+
+        let mut looped = Connection::new("a", "a", "u");
+        looped.proxy_jump = Some("a".into());
+        assert!(resolve_jumps(&looped, &store).is_err());
+    }
+}

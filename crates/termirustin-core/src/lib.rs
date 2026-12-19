@@ -1,0 +1,20 @@
+//! TermiRustin core: everything that does not depend on a user interface.
+//!
+//! The CLI/TUI binary and any future GUI front-end are built on top of this
+//! crate, so the logic here stays free of terminal or window handling.
+
+pub mod ai;
+pub mod audit;
+pub mod authlog;
+pub mod docker;
+pub mod keys;
+pub mod monitor;
+pub mod paths;
+pub mod profile;
+pub mod recording;
+pub mod sftp;
+pub mod ssh;
+pub mod sshconfig;
+
+pub use profile::{Connection, Store};
+pub use ssh::{ExecOutput, HostKeyPolicy, Prompter, SshSession};
