@@ -18,11 +18,15 @@ open source, dan berbasis terminal.
 | Terminal | `connect NAMA [--record]` | Shell interaktif dengan PTY, ikut resize, exit code diteruskan |
 | Perintah sekali jalan | `exec NAMA -- cmd` | stdout/stderr/exit code seperti `ssh host cmd` |
 | Jump host | `add ... -J bastion` | ProxyJump bertingkat lewat `direct-tcpip` |
-| Monitoring | `monitor NAMA [--json]` | CPU, memori, swap, disk, load, uptime, RX/TX per detik + grafik |
+| Monitoring | `monitor NAMA [--json]` | CPU, memori, swap, disk, load, uptime, RX/TX per detik + grafik. Di dalam container (cgroup v2), CPU dan memori memakai batas container itu sendiri |
 | Audit keamanan | `audit NAMA` | Membaca log auth SSH (read-only); menandai IP brute-force dan **login berhasil setelah banyak gagal** |
 | Docker | `docker NAMA ps/stats/logs/start/stop/restart`, `docker NAMA compose ls/start/stop/restart` | Nama divalidasi, tidak bisa disisipi perintah shell |
 | SFTP | `sftp NAMA ls/get/put` | Dengan progres |
 | SSH key | `key gen`, `key install NAMA` | Ed25519; `install` memindahkan login password ke key dalam satu langkah, lalu menguji key-nya |
+| Snippet | `snip add/ls/rm/run` | Perintah tersimpan dengan `{{placeholder}}` |
+| Riwayat perintah | `history NAMA [cari]` | Dari `exec`, `snip run`, dan yang diketik di shell interaktif (baris yang diedit dengan panah/Tab diabaikan; baris berawalan spasi tidak dicatat) |
+| Edit file remote | `edit NAMA PATH` | Buka di `$VISUAL`/`$EDITOR` lokal, simpan balik jika berubah (izin file dipertahankan). Editor GUI: `EDITOR="code --wait"` |
+| Kuota trafik | `quota set NAMA 1000 --reset-day 15`, `quota show NAMA` | Dari `vnstat` di server; tampil juga di dashboard monitor beserta proyeksi akhir periode |
 | Rekaman sesi | `rec list/play/search` | Format asciicast v2 (bisa diputar `asciinema`), file `0600` |
 | AI (BYOK) | `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
 | Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain |
@@ -53,7 +57,9 @@ termirustin key install web      # pindah dari password ke key
 
 - **Host key** dicek terhadap `~/.ssh/known_hosts` (kompatibel dengan OpenSSH). Key yang belum dikenal
   ditanyakan dulu (atau `--accept-new-host-keys`); **key yang berubah selalu ditolak**.
-- **Autentikasi**: ssh-agent → identity file profil (atau `~/.ssh/id_ed25519|id_ecdsa|id_rsa`) → password.
+- **Autentikasi**: ssh-agent (Unix: `SSH_AUTH_SOCK`; Windows: OpenSSH agent pipe atau Pageant) → identity file
+  profil (atau `~/.ssh/id_ed25519|id_ecdsa|id_rsa`) → password → keyboard-interactive (OTP/2FA).
+  Login dua faktor (mis. key + kode) didukung.
   Password dan passphrase hanya ditanyakan saat dibutuhkan, tidak pernah disimpan.
 - **Rekaman sesi** bisa berisi data sensitif; file dibuat dengan izin `0600`.
 
@@ -74,6 +80,7 @@ journalctl -u nginx -n 50 | termirustin ai explain
 
 ```bash
 termirustin agent allow web          # izin per koneksi; mati secara default
+termirustin agent approve claude-code   # izin per agen (nama dari clientInfo MCP)
 claude mcp add termirustin -- termirustin agent serve
 # atau tanpa run_command:
 claude mcp add termirustin -- termirustin agent serve --read-only
@@ -85,11 +92,15 @@ Tools yang tersedia: `list_connections`, `run_command`, `server_metrics`, `list_
 `read_file`, `docker_containers`, `ssh_security_audit`.
 
 Aturannya:
+- Setiap agen harus di-approve dulu berdasarkan namanya. Agen yang belum di-approve ditolak, lalu
+  muncul di `agent status` sebagai "waiting". Nama itu dilaporkan oleh agennya sendiri, jadi ini
+  pengaman dari kejutan, bukan autentikasi.
 - Agen hanya melihat koneksi yang Anda izinkan, dan izin dicek ulang di setiap panggilan.
 - Password dan private key tidak pernah sampai ke agen. Bridge hanya login lewat ssh-agent atau
   key tanpa passphrase, dan tidak pernah menampilkan prompt.
 - Hanya host yang sudah ada di `known_hosts` yang diterima.
-- Setiap panggilan, berhasil atau ditolak, dicatat di log audit (JSONL, `0600`).
+- Setiap panggilan, berhasil atau ditolak, dicatat di log audit (JSONL, `0600`), termasuk
+  potongan awal output yang diterima agen.
 - Host, perintah, dan output yang dikembalikan **memang dikirim ke agen** (dan ke penyedia modelnya).
 
 ## Struktur
@@ -108,11 +119,9 @@ crates/
 - GUI desktop dan aplikasi mobile
 - Tab terminal di dalam TUI (sekarang satu sesi per jendela terminal)
 - Tes jaringan terjadwal (bandwidth, packet loss, latency) dan riwayat 7 hari
-- Metrik khusus container (cgroup) dan kuota trafik
 - Rekaman terenkripsi, sinkronisasi terenkripsi antar perangkat
-- Edit file remote di editor lokal dengan write-back, SFTP dua panel
-- Transfer `rz/sz`, riwayat perintah dan snippet tersimpan
-- Autentikasi keyboard-interactive (2FA) dan ssh-agent di Windows
+- SFTP dua panel
+- Transfer `rz/sz`
 
 ## Lisensi
 

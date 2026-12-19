@@ -18,6 +18,9 @@ pub struct Entry {
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_status: Option<u32>,
+    /// The start of what the agent received back, so the user can see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
 }
 
 impl Entry {
@@ -35,8 +38,21 @@ impl Entry {
             arguments,
             outcome: String::new(),
             exit_status: None,
+            output_preview: None,
         }
     }
+}
+
+/// Keep at most `max` bytes of `text`, cut on a character boundary.
+pub fn preview(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 pub fn append(path: &Path, entry: &Entry) -> Result<()> {

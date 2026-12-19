@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::ssh::ConnectOptions;
 use termirustin_core::{
-    Connection, HostKeyPolicy, SshSession, Store, ai, audit, authlog, docker, keys, monitor, paths,
-    recording, sftp, sshconfig,
+    Connection, HostKeyPolicy, SshSession, Store, agents, ai, audit, authlog, docker, keys,
+    monitor, paths, recording, sftp, sshconfig, traffic,
 };
 
 use crate::prompt::{TerminalPrompter, confirm};
@@ -133,6 +134,23 @@ enum Cmd {
         #[command(subcommand)]
         action: RecCmd,
     },
+    /// Saved commands, with {{placeholders}}.
+    Snip {
+        #[command(subcommand)]
+        action: SnipCmd,
+    },
+    /// Commands you ran on a connection, most recent first.
+    History {
+        target: String,
+        query: Option<String>,
+    },
+    /// Edit a remote file in your local editor ($VISUAL / $EDITOR) and save it back.
+    Edit { target: String, path: String },
+    /// Monthly traffic allowance (read from vnstat on the server).
+    Quota {
+        #[command(subcommand)]
+        action: QuotaCmd,
+    },
     /// Agent Bridge for AI agents (MCP).
     Agent {
         #[command(subcommand)]
@@ -243,6 +261,50 @@ enum RecCmd {
 }
 
 #[derive(Subcommand)]
+enum SnipCmd {
+    /// Save a command: `snip add restart-web 'sudo systemctl restart {{svc}}'`.
+    Add {
+        name: String,
+        command: String,
+        #[arg(short, long)]
+        description: Option<String>,
+        #[arg(short, long = "tag")]
+        tags: Vec<String>,
+    },
+    #[command(alias = "ls")]
+    List { query: Option<String> },
+    #[command(alias = "rm")]
+    Remove { name: String },
+    /// Run a snippet: `snip run restart-web web svc=nginx`.
+    Run {
+        name: String,
+        target: String,
+        /// Placeholder values as KEY=VALUE.
+        vars: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuotaCmd {
+    /// `quota set web 1000 --reset-day 15` (GB per month).
+    Set {
+        name: String,
+        limit_gb: f64,
+        #[arg(long, default_value_t = 1)]
+        reset_day: u8,
+        /// Count outbound traffic only.
+        #[arg(long)]
+        outbound_only: bool,
+    },
+    Clear {
+        name: String,
+    },
+    Show {
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AgentCmd {
     /// Run the MCP server on stdio (configure this in your agent).
     Serve {
@@ -254,7 +316,11 @@ enum AgentCmd {
     Allow { name: String },
     /// Stop agents from using a connection.
     Revoke { name: String },
-    /// Show which connections agents may use, and how to configure an agent.
+    /// Approve an AI agent by the name it reports (see `agent status`).
+    Approve { agent: String },
+    /// Withdraw an agent's approval.
+    Deny { agent: String },
+    /// Show which agents and connections are allowed, and how to configure an agent.
     Status,
     /// Show what agents did.
     Log {
@@ -279,6 +345,11 @@ pub async fn connect(store: &Store, conn: &Connection) -> Result<SshSession> {
 
 #[tokio::main]
 async fn main() {
+    // Exit quietly when output is piped into something like `head`.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     if let Err(e) = run(Cli::parse()).await {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -406,7 +477,9 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
-            let code = shell::interactive(&session, recorder).await?;
+            let code =
+                shell::interactive(&session, recorder, History::for_connection(&conn.name).ok())
+                    .await?;
             let _ = session.close().await;
             if let Some(code) = code.filter(|c| *c != 0) {
                 std::process::exit(code as i32);
@@ -417,7 +490,11 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Exec { target, command } => {
             let conn = store.resolve(&target)?;
             let session = connect(&store, &conn).await?;
-            let out = session.exec(&command.join(" ")).await?;
+            let command = command.join(" ");
+            if let Ok(h) = History::for_connection(&conn.name) {
+                let _ = h.push(&command);
+            }
+            let out = session.exec(&command).await?;
             use std::io::Write;
             std::io::stdout().write_all(&out.stdout)?;
             std::io::stderr().write_all(&out.stderr)?;
@@ -445,7 +522,7 @@ async fn run(cli: Cli) -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "hostname": m.hostname, "cpu_percent": m.cpu_percent, "mem_percent": m.mem_percent,
+                        "hostname": m.hostname, "in_container": m.in_container, "cpu_percent": m.cpu_percent, "mem_percent": m.mem_percent,
                         "swap_percent": m.swap_percent, "disk_percent": m.disk_percent, "load": m.load,
                         "rx_bytes_per_sec": m.rx_bytes_per_sec, "tx_bytes_per_sec": m.tx_bytes_per_sec,
                     }))?
@@ -458,6 +535,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Arc::new(session),
                 &conn.name,
                 Duration::from_secs(interval.max(1)),
+                conn.traffic_quota.clone(),
             )
             .await;
             ratatui::restore();
@@ -503,6 +581,32 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Ai { action } => ai_cmd(&store, action).await,
         Cmd::Rec { action } => rec_cmd(action),
         Cmd::Agent { action } => agent_cmd(&mut store, action).await,
+        Cmd::Snip { action } => snip_cmd(&store, action).await,
+        Cmd::History { target, query } => {
+            let name = store.resolve(&target)?.name;
+            for c in History::for_connection(&name)?.search(query.as_deref().unwrap_or("")) {
+                println!("{c}");
+            }
+            Ok(())
+        }
+        Cmd::Edit { target, path } => {
+            let conn = store.resolve(&target)?;
+            let session = connect(&store, &conn).await?;
+            let client = session.sftp().await?;
+            let editor = sftp::editor_command();
+            match sftp::edit_remote(&client, &path, &editor).await? {
+                sftp::EditOutcome::Unchanged => println!("No changes; {path} left as it was."),
+                sftp::EditOutcome::Saved { bytes } => {
+                    println!(
+                        "Saved {path} on {} ({}).",
+                        conn.name,
+                        monitor::human_bytes(bytes as f64)
+                    )
+                }
+            }
+            Ok(())
+        }
+        Cmd::Quota { action } => quota_cmd(&mut store, action).await,
     }
 }
 
@@ -957,7 +1061,51 @@ async fn agent_cmd(store: &mut Store, action: AgentCmd) -> Result<()> {
             println!("AI agents can no longer use '{name}' (takes effect on their next call).");
             Ok(())
         }
+        AgentCmd::Approve { agent } => {
+            let mut reg = agents::Registry::load_default()?;
+            reg.approve(&agent);
+            reg.save()?;
+            println!("Agent '{agent}' approved. It can use the connections you allowed.");
+            Ok(())
+        }
+        AgentCmd::Deny { agent } => {
+            let mut reg = agents::Registry::load_default()?;
+            let was = reg.revoke(&agent);
+            reg.pending.retain(|p| p.name != agent);
+            reg.save()?;
+            println!(
+                "{}",
+                if was {
+                    format!("Agent '{agent}' is no longer approved.")
+                } else {
+                    format!("Agent '{agent}' was not approved.")
+                }
+            );
+            Ok(())
+        }
         AgentCmd::Status => {
+            let reg = agents::Registry::load_default()?;
+            if reg.approved.is_empty() {
+                println!("No agent approved yet.");
+            } else {
+                println!("Approved agents:");
+                for a in &reg.approved {
+                    println!(
+                        "  {:<20} since {}",
+                        a.name,
+                        &a.approved_at[..19.min(a.approved_at.len())]
+                    );
+                }
+            }
+            for p in &reg.pending {
+                println!(
+                    "  waiting: {:<11} asked {} — approve with `termirustin agent approve {}`",
+                    p.name,
+                    &p.first_seen[..19.min(p.first_seen.len())],
+                    p.name
+                );
+            }
+            println!();
             let allowed: Vec<_> = store
                 .connections
                 .iter()
@@ -1020,5 +1168,163 @@ async fn agent_cmd(store: &mut Store, action: AgentCmd) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+async fn snip_cmd(store: &Store, action: SnipCmd) -> Result<()> {
+    let mut snips = Snippets::load_default()?;
+    match action {
+        SnipCmd::Add {
+            name,
+            command,
+            description,
+            tags,
+        } => {
+            snips.add(Snippet {
+                name: name.clone(),
+                command,
+                description,
+                tags,
+            })?;
+            snips.save()?;
+            println!("Saved snippet '{name}'.");
+        }
+        SnipCmd::List { query } => {
+            let list = snips.search(query.as_deref().unwrap_or(""));
+            if list.is_empty() {
+                println!("No snippets. Save one with `termirustin snip add NAME 'COMMAND'`.");
+            }
+            for s in list {
+                println!("{:<20} {}", s.name, s.command);
+                if let Some(d) = &s.description {
+                    println!("{:<20} └ {d}", "");
+                }
+            }
+        }
+        SnipCmd::Remove { name } => {
+            snips
+                .remove(&name)
+                .with_context(|| format!("no snippet named '{name}'"))?;
+            snips.save()?;
+            println!("Removed snippet '{name}'.");
+        }
+        SnipCmd::Run { name, target, vars } => {
+            let snip = snips
+                .get(&name)
+                .with_context(|| format!("no snippet named '{name}'"))?;
+            let vars: Vec<(String, String)> = vars
+                .iter()
+                .map(|kv| {
+                    kv.split_once('=')
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .with_context(|| format!("'{kv}' is not KEY=VALUE"))
+                })
+                .collect::<Result<_>>()?;
+            let command = snippets::render(&snip.command, &vars)?;
+            let conn = store.resolve(&target)?;
+            let session = connect(store, &conn).await?;
+            eprintln!("$ {command}");
+            if let Ok(h) = History::for_connection(&conn.name) {
+                let _ = h.push(&command);
+            }
+            let out = session.exec(&command).await?;
+            use std::io::Write;
+            std::io::stdout().write_all(&out.stdout)?;
+            std::io::stderr().write_all(&out.stderr)?;
+            if let Some(code) = out.exit_status.filter(|c| *c != 0) {
+                std::process::exit(code as i32);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn quota_cmd(store: &mut Store, action: QuotaCmd) -> Result<()> {
+    match action {
+        QuotaCmd::Set {
+            name,
+            limit_gb,
+            reset_day,
+            outbound_only,
+        } => {
+            if !(1..=31).contains(&reset_day) || limit_gb <= 0.0 {
+                bail!("reset day must be 1-31 and the limit positive");
+            }
+            let c = store
+                .get_mut(&name)
+                .with_context(|| format!("no connection named '{name}'"))?;
+            c.traffic_quota = Some(traffic::QuotaConfig {
+                limit_gb,
+                reset_day,
+                counted: if outbound_only {
+                    traffic::Counted::Outbound
+                } else {
+                    traffic::Counted::Both
+                },
+            });
+            store.save()?;
+            println!("Quota for '{name}': {limit_gb} GB per month, resets on day {reset_day}.");
+            Ok(())
+        }
+        QuotaCmd::Clear { name } => {
+            store
+                .get_mut(&name)
+                .with_context(|| format!("no connection named '{name}'"))?
+                .traffic_quota = None;
+            store.save()?;
+            println!("Quota for '{name}' removed.");
+            Ok(())
+        }
+        QuotaCmd::Show { target } => {
+            let conn = store.resolve(&target)?;
+            let cfg = conn.traffic_quota.clone().with_context(|| {
+                format!(
+                    "no quota set for '{}'; use `termirustin quota set`",
+                    conn.name
+                )
+            })?;
+            let session = connect(store, &conn).await?;
+            let st = quota_status(&session, &cfg).await?;
+            print_quota(&st);
+            Ok(())
+        }
+    }
+}
+
+/// Read vnstat on the server and compute the quota status.
+pub async fn quota_status(
+    session: &SshSession,
+    cfg: &traffic::QuotaConfig,
+) -> Result<traffic::QuotaStatus> {
+    let out = session.exec(traffic::VNSTAT_COMMAND).await?;
+    if out.stdout_str().trim().is_empty() {
+        bail!(
+            "vnstat is not installed or has no data on the server; install it (e.g. `apt install vnstat`) to track traffic per billing period"
+        );
+    }
+    let today = chrono::Local::now().date_naive();
+    let start = traffic::period_start(today, cfg.reset_day);
+    let (rx, tx) = traffic::vnstat_usage(&out.stdout_str(), start)?;
+    traffic::status(cfg, today, rx, tx)
+}
+
+fn print_quota(st: &traffic::QuotaStatus) {
+    let gb = |b: u64| b as f64 / 1e9;
+    println!(
+        "Used {:.2} GB of {:.0} GB ({:.1}%) since {} (↓ {:.2} GB, ↑ {:.2} GB)",
+        gb(st.used_bytes),
+        gb(st.limit_bytes),
+        st.percent,
+        st.period_start,
+        gb(st.rx_bytes),
+        gb(st.tx_bytes)
+    );
+    println!(
+        "Resets on {}. At the current rate: {:.1} GB by then.",
+        st.next_reset,
+        gb(st.projected_bytes)
+    );
+    if st.projected_bytes > st.limit_bytes {
+        println!("⚠ On track to exceed the quota.");
     }
 }

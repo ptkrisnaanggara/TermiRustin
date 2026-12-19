@@ -8,6 +8,7 @@
 //! * Only hosts already in `known_hosts` are accepted.
 //! * Every call, allowed or refused, is appended to the audit log
 //!   (`termirustin agent log`).
+//! * Each agent must be approved by name (`termirustin agent approve NAME`).
 //! * `--read-only` removes the `run_command` tool.
 
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use termirustin_core::ssh::{ConnectOptions, NoPrompt};
 use termirustin_core::{
-    HostKeyPolicy, SshSession, Store, audit, authlog, docker, monitor, paths, sftp,
+    HostKeyPolicy, SshSession, Store, agents, audit, authlog, docker, monitor, paths, sftp,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -27,6 +28,7 @@ const MAX_OUTPUT: usize = 100 * 1024;
 
 pub struct Bridge {
     read_only: bool,
+    skip_approval: bool,
     agent: String,
     sessions: HashMap<String, Arc<SshSession>>,
     audit_path: std::path::PathBuf,
@@ -36,6 +38,7 @@ impl Bridge {
     pub fn new(read_only: bool) -> Result<Self> {
         Ok(Self {
             read_only,
+            skip_approval: false,
             agent: "unknown-agent".into(),
             sessions: HashMap::new(),
             audit_path: paths::agent_audit_log()?,
@@ -178,7 +181,13 @@ impl Bridge {
         let mut entry = audit::Entry::new(&self.agent, &name, connection.as_deref(), args.clone());
         let started = Instant::now();
 
-        let outcome = self.dispatch(&name, &args, &mut entry).await;
+        let outcome = match self.check_approved() {
+            Ok(()) => self.dispatch(&name, &args, &mut entry).await,
+            Err(e) => Err(e),
+        };
+        if let Ok(text) = &outcome {
+            entry.output_preview = Some(audit::preview(text, 2048));
+        }
         entry.outcome = match &outcome {
             Ok(_) => format!("ok ({} ms)", started.elapsed().as_millis()),
             Err(e) => format!("error: {e:#}"),
@@ -200,6 +209,25 @@ impl Bridge {
                 json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true })
             }
         }
+    }
+
+    /// Agents must be approved by name before any tool works.
+    fn check_approved(&self) -> Result<()> {
+        if self.skip_approval {
+            return Ok(());
+        }
+        let mut reg = agents::Registry::load_default()?;
+        if reg.is_approved(&self.agent) {
+            return Ok(());
+        }
+        if reg.note_pending(&self.agent) {
+            let _ = reg.save();
+        }
+        bail!(
+            "agent '{}' is not approved for TermiRustin yet. Ask the user to run: termirustin agent approve {}",
+            self.agent,
+            self.agent
+        )
     }
 
     async fn dispatch(
@@ -373,6 +401,7 @@ mod tests {
     fn bridge(read_only: bool) -> Bridge {
         Bridge {
             read_only,
+            skip_approval: true,
             agent: "test".into(),
             sessions: HashMap::new(),
             audit_path: std::env::temp_dir().join("trs-bridge-test.jsonl"),

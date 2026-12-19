@@ -18,7 +18,62 @@ echo '@@uptime'; cat /proc/uptime; \
 echo '@@nproc'; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN; \
 echo '@@df'; df -Pk / | tail -n1; \
 echo '@@hostname'; hostname; \
+echo '@@container'; if [ -f /.dockerenv ] || [ -f /run/.containerenv ] \
+  || grep -qE '/(docker|lxc|kubepods|containerd|libpod)' /proc/1/cgroup 2>/dev/null \
+  || grep -qa 'container=' /proc/1/environ 2>/dev/null; then echo yes; fi; \
+echo '@@cgroup'; if [ -f /sys/fs/cgroup/cpu.stat ]; then \
+  echo \"cpu.max $(cat /sys/fs/cgroup/cpu.max 2>/dev/null)\"; grep '^usage_usec ' /sys/fs/cgroup/cpu.stat; \
+  echo \"memory.current $(cat /sys/fs/cgroup/memory.current 2>/dev/null)\"; \
+  echo \"memory.max $(cat /sys/fs/cgroup/memory.max 2>/dev/null)\"; \
+  grep '^inactive_file ' /sys/fs/cgroup/memory.stat 2>/dev/null; fi; \
 echo '@@end'";
+
+/// Resource accounting of the container the shell runs in (cgroup v2).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cgroup {
+    pub usage_usec: u64,
+    /// CPU limit in cores (`cpu.max` quota / period), if one is set.
+    pub cpu_limit: Option<f64>,
+    pub mem_current: u64,
+    pub mem_max: Option<u64>,
+    pub inactive_file: u64,
+}
+
+impl Cgroup {
+    fn parse(text: &str) -> Option<Self> {
+        let mut c = Cgroup::default();
+        let mut seen = false;
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(key), rest) = (it.next(), it.collect::<Vec<_>>()) else {
+                continue;
+            };
+            match key {
+                "usage_usec" => {
+                    c.usage_usec = rest.first()?.parse().ok()?;
+                    seen = true;
+                }
+                "cpu.max" => {
+                    if let (Some(q), Some(p)) = (rest.first(), rest.get(1))
+                        && let (Ok(q), Ok(p)) = (q.parse::<f64>(), p.parse::<f64>())
+                        && p > 0.0
+                    {
+                        c.cpu_limit = Some(q / p);
+                    }
+                }
+                "memory.current" => {
+                    c.mem_current = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0)
+                }
+                "memory.max" => c.mem_max = rest.first().and_then(|v| v.parse().ok()),
+                "inactive_file" => {
+                    c.inactive_file = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0)
+                }
+                _ => {}
+            }
+        }
+        seen.then_some(c)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CpuTimes {
@@ -47,6 +102,8 @@ pub struct Snapshot {
     pub disk_used_kb: u64,
     /// Per interface, loopback excluded.
     pub net: BTreeMap<String, NetCounters>,
+    /// Set when the shell runs inside a container with cgroup v2 accounting.
+    pub container: Option<Cgroup>,
 }
 
 impl Snapshot {
@@ -134,6 +191,9 @@ impl Snapshot {
             s.disk_used_kb = df[2].parse().unwrap_or(0);
         }
         s.hostname = get("hostname").trim().to_string();
+        if get("container").trim() == "yes" {
+            s.container = Cgroup::parse(get("cgroup"));
+        }
         Ok(s)
     }
 
@@ -163,6 +223,8 @@ fn split_sections(output: &str) -> BTreeMap<String, String> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Metrics {
     pub hostname: String,
+    /// True when CPU and memory are the container's own numbers.
+    pub in_container: bool,
     pub cpu_percent: f64,
     pub cpus: u32,
     pub mem_percent: f64,
@@ -212,13 +274,31 @@ impl Metrics {
             }
             _ => (0.0, 0.0),
         };
+        let mut cpu_percent = pct(busy, total);
+        let (mut mem_used_kb, mut mem_total_kb) = (cur.mem_used_kb(), cur.mem_total_kb);
+        let mut cpus = cur.cpus;
+        if let Some(cg) = &cur.container {
+            let cores = cg.cpu_limit.unwrap_or(cur.cpus as f64).max(0.01);
+            if let (Some(pc), true) = (prev.and_then(|p| p.container.as_ref()), secs > 0.0) {
+                let used = cg.usage_usec.saturating_sub(pc.usage_usec) as f64;
+                cpu_percent = (used / (secs * 1e6 * cores) * 100.0).clamp(0.0, 100.0);
+            } else if cur.uptime_secs > 0.0 {
+                cpu_percent = 0.0;
+            }
+            mem_used_kb = cg.mem_current.saturating_sub(cg.inactive_file) / 1024;
+            if let Some(max) = cg.mem_max {
+                mem_total_kb = (max / 1024).min(cur.mem_total_kb.max(1));
+            }
+            cpus = cores.ceil() as u32;
+        }
         Metrics {
             hostname: cur.hostname.clone(),
-            cpu_percent: pct(busy, total),
-            cpus: cur.cpus,
-            mem_percent: pct(cur.mem_used_kb(), cur.mem_total_kb),
-            mem_used_kb: cur.mem_used_kb(),
-            mem_total_kb: cur.mem_total_kb,
+            in_container: cur.container.is_some(),
+            cpu_percent,
+            cpus,
+            mem_percent: pct(mem_used_kb, mem_total_kb),
+            mem_used_kb,
+            mem_total_kb,
             swap_percent: pct(
                 cur.swap_total_kb.saturating_sub(cur.swap_free_kb),
                 cur.swap_total_kb,
@@ -304,6 +384,31 @@ mod tests {
         assert!((m.disk_percent - 25.0).abs() < 1e-9);
         assert_eq!(m.rx_bytes_per_sec, 5_000.0);
         assert_eq!(m.tx_bytes_per_sec, 1_000.0);
+    }
+
+    #[test]
+    fn container_numbers() {
+        let cg = |usage: u64| {
+            format!(
+                "@@container\nyes\n@@cgroup\ncpu.max 50000 100000\nusage_usec {usage}\nmemory.current 314572800\nmemory.max 536870912\ninactive_file 104857600\n"
+            )
+        };
+        let a = Snapshot::parse(&(sample_output(1000, 8850, 0, 0) + &cg(1_000_000))).unwrap();
+        let b = Snapshot::parse(&(sample_output(1500, 9350, 0, 0) + &cg(1_500_000))).unwrap();
+        let m = Metrics::between(Some(&a), &b, 2.0);
+        assert!(m.in_container);
+        // 0.5 s of CPU over 2 s with a 0.5-core limit = 50 %.
+        assert!((m.cpu_percent - 50.0).abs() < 1e-9, "{}", m.cpu_percent);
+        assert_eq!(m.mem_used_kb, 200 * 1024);
+        assert_eq!(m.mem_total_kb, 512 * 1024);
+        assert_eq!(m.cpus, 1);
+
+        // A host (no container marker) ignores the root cgroup.
+        let host = Snapshot::parse(
+            &(sample_output(1000, 8850, 0, 0) + "@@container\n@@cgroup\nusage_usec 5\n"),
+        )
+        .unwrap();
+        assert!(host.container.is_none());
     }
 
     #[test]

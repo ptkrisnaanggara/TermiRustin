@@ -16,7 +16,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
     /// Unique name used on the command line and in the UI.
     pub name: String,
@@ -44,6 +44,12 @@ pub struct Connection {
     pub agent_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Monthly traffic allowance, if the provider has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_quota: Option<crate::traffic::QuotaConfig>,
+    /// Include this server in scheduled network checks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub netcheck: bool,
 }
 
 impl Connection {
@@ -60,6 +66,8 @@ impl Connection {
             tags: Vec::new(),
             agent_allowed: false,
             notes: None,
+            traffic_quota: None,
+            netcheck: false,
         }
     }
 

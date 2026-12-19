@@ -13,12 +13,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline};
 use termirustin_core::SshSession;
 use termirustin_core::monitor::{self, Metrics, human_bytes, human_duration};
+use termirustin_core::traffic;
 use tokio::sync::mpsc;
 
 const HISTORY: usize = 120;
 
 enum Update {
     Metrics(Metrics),
+    Quota(Result<traffic::QuotaStatus, String>),
     Error(String),
 }
 
@@ -28,11 +30,24 @@ pub async fn run(
     session: Arc<SshSession>,
     title: &str,
     interval: Duration,
+    quota: Option<traffic::QuotaConfig>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(8);
     let sampler = tokio::spawn(async move {
         let mut prev: Option<(monitor::Snapshot, Instant)> = None;
+        let mut last_quota: Option<Instant> = None;
         loop {
+            if let Some(cfg) = &quota
+                && last_quota.is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+            {
+                last_quota = Some(Instant::now());
+                let st = crate::quota_status(&session, cfg)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                if tx.send(Update::Quota(st)).await.is_err() {
+                    break;
+                }
+            }
             let update = match monitor::sample(&session).await {
                 Ok(snap) => {
                     let now = Instant::now();
@@ -55,6 +70,7 @@ pub async fn run(
     });
 
     let mut latest: Option<Metrics> = None;
+    let mut quota_state: Option<Result<traffic::QuotaStatus, String>> = None;
     let mut error: Option<String> = None;
     let mut cpu_hist: VecDeque<u64> = VecDeque::with_capacity(HISTORY);
     let mut rx_hist: VecDeque<u64> = VecDeque::with_capacity(HISTORY);
@@ -70,6 +86,7 @@ pub async fn run(
                     latest = Some(m);
                     error = None;
                 }
+                Update::Quota(q) => quota_state = Some(q),
                 Update::Error(e) => error = Some(e),
             }
         }
@@ -82,6 +99,7 @@ pub async fn run(
                 &cpu_hist,
                 &rx_hist,
                 &tx_hist,
+                quota_state.as_ref(),
             )
         }) {
             break Err(e.into());
@@ -123,6 +141,7 @@ fn gauge<'a>(title: &'a str, pct: f64, label: String) -> Gauge<'a> {
         .label(label)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     f: &mut ratatui::Frame,
     title: &str,
@@ -131,11 +150,13 @@ fn draw(
     cpu: &VecDeque<u64>,
     rx: &VecDeque<u64>,
     tx: &VecDeque<u64>,
+    quota: Option<&Result<traffic::QuotaStatus, String>>,
 ) {
     let area = f.area();
-    let [header, gauges, charts, footer] = Layout::vertical([
+    let [header, gauges, quota_area, charts, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(6),
+        Constraint::Length(if quota.is_some() { 3 } else { 0 }),
         Constraint::Min(6),
         Constraint::Length(1),
     ])
@@ -143,8 +164,9 @@ fn draw(
 
     let head = match m {
         Some(m) => format!(
-            " {title} — {}  ·  {} CPUs  ·  load {:.2} {:.2} {:.2}  ·  up {}",
+            " {title} — {}{}  ·  {} CPUs  ·  load {:.2} {:.2} {:.2}  ·  up {}",
             m.hostname,
+            if m.in_container { " [container]" } else { "" },
             m.cpus,
             m.load[0],
             m.load[1],
@@ -208,6 +230,43 @@ fn draw(
         ),
         disk_a,
     );
+
+    match quota {
+        Some(Ok(q)) => {
+            let gb = |b: u64| b as f64 / 1e9;
+            let warn = if q.projected_bytes > q.limit_bytes {
+                "  ⚠ on track to exceed"
+            } else {
+                ""
+            };
+            f.render_widget(
+                gauge(
+                    "Traffic quota",
+                    q.percent,
+                    format!(
+                        "{:.1} / {:.0} GB ({:.0}%)  ·  resets {}  ·  projected {:.0} GB{warn}",
+                        gb(q.used_bytes),
+                        gb(q.limit_bytes),
+                        q.percent,
+                        q.next_reset,
+                        gb(q.projected_bytes)
+                    ),
+                ),
+                quota_area,
+            );
+        }
+        Some(Err(e)) => f.render_widget(
+            Paragraph::new(e.clone())
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title("Traffic quota"),
+                )
+                .yellow(),
+            quota_area,
+        ),
+        None => {}
+    }
 
     let [cpu_chart, net_chart] =
         Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(charts);

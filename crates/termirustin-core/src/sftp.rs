@@ -146,6 +146,104 @@ where
     Ok(total)
 }
 
+/// What happened when a remote file was edited locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditOutcome {
+    Unchanged,
+    Saved { bytes: u64 },
+}
+
+/// The editor to use: `$VISUAL`, `$EDITOR`, else a platform default.
+/// GUI editors must wait for the file to close (e.g. `code --wait`).
+pub fn editor_command() -> Vec<String> {
+    let from_env = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .ok()
+        .filter(|e| !e.trim().is_empty());
+    let cmd = from_env.unwrap_or_else(|| {
+        if cfg!(windows) {
+            "notepad".into()
+        } else if which("nano") {
+            "nano".into()
+        } else {
+            "vi".into()
+        }
+    });
+    cmd.split_whitespace().map(str::to_string).collect()
+}
+
+fn which(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|p| p.join(program).is_file()))
+        .unwrap_or(false)
+}
+
+/// Download `remote` to a private temporary file, open it in the local
+/// editor, and write it back if it changed. A file that does not exist yet
+/// starts empty and is created only if something was written.
+pub async fn edit_remote(
+    sftp: &SftpSession,
+    remote: &str,
+    editor: &[String],
+) -> Result<EditOutcome> {
+    let (program, args) = editor.split_first().context("no editor configured")?;
+    let exists = sftp.try_exists(remote).await.unwrap_or(false);
+    let original = if exists {
+        sftp.read(remote)
+            .await
+            .with_context(|| format!("reading {remote}"))?
+    } else {
+        Vec::new()
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "termirustin-edit-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let name = remote
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or("file");
+    let local = dir.join(name);
+    std::fs::write(&local, &original)?;
+
+    let result = async {
+        let status = tokio::process::Command::new(program)
+            .args(args)
+            .arg(&local)
+            .status()
+            .await
+            .with_context(|| format!("starting editor '{program}'"))?;
+        if !status.success() {
+            anyhow::bail!("editor exited with {status}; the remote file was not changed");
+        }
+        let edited = std::fs::read(&local)?;
+        if edited == original || (!exists && edited.is_empty()) {
+            return Ok(EditOutcome::Unchanged);
+        }
+        let mut f = sftp
+            .create(remote)
+            .await
+            .with_context(|| format!("writing {remote}"))?;
+        f.write_all(&edited).await?;
+        f.shutdown().await?;
+        Ok(EditOutcome::Saved {
+            bytes: edited.len() as u64,
+        })
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 /// `0o755` → `rwxr-xr-x`.
 pub fn mode_string(mode: u32) -> String {
     let mut s = String::with_capacity(9);

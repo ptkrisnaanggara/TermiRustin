@@ -12,9 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use russh::client::AuthResult;
+use russh::client::KeyboardInteractiveAuthResponse;
 use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
-use russh::{ChannelMsg, Disconnect};
+use russh::{ChannelMsg, Disconnect, MethodKind};
 
 use crate::paths;
 use crate::profile::{Connection, Store};
@@ -25,6 +27,12 @@ pub trait Prompter: Send + Sync {
     fn secret(&self, prompt: &str) -> Option<String>;
     /// Ask whether to trust a host key seen for the first time.
     fn confirm_host_key(&self, host: &str, port: u16, algorithm: &str, fingerprint: &str) -> bool;
+    /// Ask for a visible answer (keyboard-interactive prompts with echo).
+    fn text(&self, prompt: &str) -> Option<String> {
+        self.secret(prompt)
+    }
+    /// Show a message from the server (e.g. 2FA instructions).
+    fn message(&self, _text: &str) {}
 }
 
 /// A prompter for non-interactive use (the Agent Bridge, scripts): it never
@@ -392,6 +400,26 @@ fn default_key_paths() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Methods the server still accepts; `None` until it has told us.
+type Allowed = Option<Vec<MethodKind>>;
+
+fn allows(allowed: &Allowed, kind: MethodKind) -> bool {
+    allowed.as_ref().is_none_or(|a| a.contains(&kind))
+}
+
+/// Record a failed attempt's remaining methods. Returns true on success.
+fn record(res: AuthResult, allowed: &mut Allowed) -> bool {
+    match res {
+        AuthResult::Success => true,
+        AuthResult::Failure {
+            remaining_methods, ..
+        } => {
+            *allowed = Some(remaining_methods.iter().cloned().collect());
+            false
+        }
+    }
+}
+
 async fn authenticate(
     handle: &mut Handle<Handler>,
     conn: &Connection,
@@ -399,58 +427,125 @@ async fn authenticate(
     prompter: &dyn Prompter,
 ) -> Result<()> {
     let user = conn.user.as_str();
+    let mut allowed: Allowed = None;
 
-    if opts.use_agent && try_agent(handle, user).await {
+    // "none" tells us which methods the server offers (and succeeds on
+    // servers that need no authentication at all).
+    if record(handle.authenticate_none(user).await?, &mut allowed) {
         return Ok(());
     }
 
-    let keys = match &conn.identity_file {
-        Some(p) => vec![p.clone()],
-        None => default_key_paths(),
-    };
-    let rsa_hash = handle
-        .best_supported_rsa_hash()
-        .await
-        .ok()
-        .flatten()
-        .flatten();
-    for path in keys {
-        let key = match load_key(&path, prompter) {
-            Ok(Some(k)) => k,
-            Ok(None) => continue,
-            Err(e) => {
-                if conn.identity_file.is_some() {
-                    return Err(e);
-                }
-                continue;
-            }
+    if opts.use_agent
+        && allows(&allowed, MethodKind::PublicKey)
+        && try_agent(handle, user, &mut allowed).await
+    {
+        return Ok(());
+    }
+
+    if allows(&allowed, MethodKind::PublicKey) {
+        let keys = match &conn.identity_file {
+            Some(p) => vec![p.clone()],
+            None => default_key_paths(),
         };
-        let res = handle
-            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash))
-            .await?;
-        if res.success() {
-            return Ok(());
+        let rsa_hash = handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        for path in keys {
+            let key = match load_key(&path, prompter) {
+                Ok(Some(k)) => k,
+                Ok(None) => continue,
+                Err(e) if conn.identity_file.is_some() => return Err(e),
+                Err(_) => continue,
+            };
+            let res = handle
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash))
+                .await?;
+            if record(res, &mut allowed) {
+                return Ok(());
+            }
+            // A partial success (e.g. key + one-time code) narrows `allowed`;
+            // the remaining factor is handled below.
+            if !allows(&allowed, MethodKind::PublicKey) {
+                break;
+            }
         }
     }
 
-    for attempt in 0..3 {
-        let prompt = if attempt == 0 {
-            format!("Password for {}: ", conn.destination())
-        } else {
-            "Wrong password, try again: ".to_string()
-        };
-        let Some(password) = prompter.secret(&prompt) else {
-            break;
-        };
-        if handle
-            .authenticate_password(user, password)
-            .await?
-            .success()
-        {
-            return Ok(());
+    if allows(&allowed, MethodKind::Password) {
+        for attempt in 0..3 {
+            let prompt = if attempt == 0 {
+                format!("Password for {}: ", conn.destination())
+            } else {
+                "Wrong password, try again: ".to_string()
+            };
+            let Some(password) = prompter.secret(&prompt) else {
+                bail!("authentication cancelled");
+            };
+            if record(
+                handle.authenticate_password(user, password).await?,
+                &mut allowed,
+            ) {
+                return Ok(());
+            }
+            if !allows(&allowed, MethodKind::Password) {
+                break; // partial success: another factor is required
+            }
         }
     }
+
+    if allows(&allowed, MethodKind::KeyboardInteractive)
+        && keyboard_interactive(handle, user, prompter).await?
+    {
+        return Ok(());
+    }
     bail!("authentication failed for {}", conn.destination())
+}
+
+/// Keyboard-interactive login: one-time codes, PAM prompts, 2FA.
+async fn keyboard_interactive(
+    handle: &mut Handle<Handler>,
+    user: &str,
+    prompter: &dyn Prompter,
+) -> Result<bool> {
+    let mut reply = handle
+        .authenticate_keyboard_interactive_start(user, None)
+        .await?;
+    for _ in 0..10 {
+        match reply {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                for text in [name, instructions] {
+                    if !text.trim().is_empty() {
+                        prompter.message(text.trim());
+                    }
+                }
+                let mut answers = Vec::with_capacity(prompts.len());
+                for p in prompts {
+                    let answer = if p.echo {
+                        prompter.text(&p.prompt)
+                    } else {
+                        prompter.secret(&p.prompt)
+                    };
+                    match answer {
+                        Some(a) => answers.push(a),
+                        None => bail!("authentication cancelled"),
+                    }
+                }
+                reply = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await?;
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn load_key(path: &Path, prompter: &dyn Prompter) -> Result<Option<russh::keys::PrivateKey>> {
@@ -469,9 +564,40 @@ fn load_key(path: &Path, prompter: &dyn Prompter) -> Result<Option<russh::keys::
     }
 }
 
-#[cfg(unix)]
-async fn try_agent(handle: &mut Handle<Handler>, user: &str) -> bool {
-    let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await else {
+type DynAgent = russh::keys::agent::client::AgentClient<
+    Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>,
+>;
+
+/// Connect to the user's ssh-agent: `SSH_AUTH_SOCK` on Unix; on Windows the
+/// OpenSSH agent pipe (or `SSH_AUTH_SOCK` naming a pipe), then Pageant.
+async fn connect_agent() -> Option<DynAgent> {
+    use russh::keys::agent::client::AgentClient;
+    #[cfg(unix)]
+    {
+        AgentClient::connect_env().await.ok().map(|a| a.dynamic())
+    }
+    #[cfg(windows)]
+    {
+        let pipe = std::env::var("SSH_AUTH_SOCK")
+            .ok()
+            .filter(|p| p.starts_with(r"\\.\pipe\"))
+            .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".to_string());
+        if let Ok(a) = AgentClient::connect_named_pipe(&pipe).await {
+            return Some(a.dynamic());
+        }
+        AgentClient::connect_pageant()
+            .await
+            .ok()
+            .map(|a| a.dynamic())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+async fn try_agent(handle: &mut Handle<Handler>, user: &str, allowed: &mut Allowed) -> bool {
+    let Some(mut agent) = connect_agent().await else {
         return false;
     };
     let Ok(identities) = agent.request_identities().await else {
@@ -488,16 +614,14 @@ async fn try_agent(handle: &mut Handle<Handler>, user: &str) -> bool {
         if let Ok(res) = handle
             .authenticate_publickey_with(user, key, rsa_hash, &mut agent)
             .await
-            && res.success()
+            && record(res, allowed)
         {
             return true;
         }
+        if !allows(allowed, MethodKind::PublicKey) {
+            break;
+        }
     }
-    false
-}
-
-#[cfg(not(unix))]
-async fn try_agent(_handle: &mut Handle<Handler>, _user: &str) -> bool {
     false
 }
 

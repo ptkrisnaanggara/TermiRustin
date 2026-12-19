@@ -3,6 +3,7 @@
 //! The CLI/TUI binary and any future GUI front-end are built on top of this
 //! crate, so the logic here stays free of terminal or window handling.
 
+pub mod agents;
 pub mod ai;
 pub mod audit;
 pub mod authlog;
@@ -13,8 +14,10 @@ pub mod paths;
 pub mod profile;
 pub mod recording;
 pub mod sftp;
+pub mod snippets;
 pub mod ssh;
 pub mod sshconfig;
+pub mod traffic;
 
 pub use profile::{Connection, Store};
 pub use ssh::{ExecOutput, HostKeyPolicy, Prompter, SshSession};

@@ -7,6 +7,7 @@ use anyhow::Result;
 use russh::ChannelMsg;
 use termirustin_core::SshSession;
 use termirustin_core::recording::Recorder;
+use termirustin_core::snippets::{History, LineCapture};
 
 /// Puts the terminal in raw mode and restores it when dropped, even on error.
 struct RawMode;
@@ -37,7 +38,9 @@ pub fn term_size() -> (u16, u16) {
 pub async fn interactive(
     session: &SshSession,
     mut recorder: Option<Recorder>,
+    history: Option<History>,
 ) -> Result<Option<u32>> {
+    let mut capture = LineCapture::default();
     let (mut cols, mut rows) = term_size();
     let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
     let mut channel = session.open_shell(&term, cols as u32, rows as u32).await?;
@@ -58,7 +61,14 @@ pub async fn interactive(
                         input_open = false;
                         channel.eof().await?;
                     }
-                    n => channel.data(&buf[..n]).await?,
+                    n => {
+                        channel.data(&buf[..n]).await?;
+                        if let Some(h) = &history {
+                            for line in capture.feed(&buf[..n]) {
+                                let _ = h.push(&line);
+                            }
+                        }
+                    }
                 }
             }
             msg = channel.wait() => {

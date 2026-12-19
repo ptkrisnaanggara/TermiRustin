@@ -13,6 +13,18 @@ impl Prompter for TerminalPrompter {
             .filter(|s| !s.is_empty())
     }
 
+    fn text(&self, prompt: &str) -> Option<String> {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).ok()?;
+        Some(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    fn message(&self, text: &str) {
+        eprintln!("{text}");
+    }
+
     fn confirm_host_key(&self, host: &str, port: u16, algorithm: &str, fingerprint: &str) -> bool {
         let target = if port == 22 {
             host.to_string()

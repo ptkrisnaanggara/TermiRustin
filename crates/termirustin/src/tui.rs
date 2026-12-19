@@ -125,6 +125,7 @@ pub async fn run(store: Store) -> Result<()> {
                         Arc::new(s),
                         &conn.name,
                         Duration::from_secs(2),
+                        conn.traffic_quota.clone(),
                     )
                     .await
                     {
@@ -161,7 +162,12 @@ fn pause() {
 async fn open_shell(store: &Store, conn: &Connection) -> Result<Option<u32>> {
     eprintln!("Connecting to {} ({})…", conn.name, conn.destination());
     let session = connect(store, conn).await?;
-    crate::shell::interactive(&session, None).await
+    crate::shell::interactive(
+        &session,
+        None,
+        termirustin_core::snippets::History::for_connection(&conn.name).ok(),
+    )
+    .await
 }
 
 fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Action {
