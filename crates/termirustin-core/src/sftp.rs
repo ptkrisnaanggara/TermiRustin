@@ -188,6 +188,152 @@ pub async fn upload(
     Ok(n)
 }
 
+/// Totals for copying a folder: files and bytes copied, folders created, and
+/// entries left out (symlinks, devices, sockets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TreeStats {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    pub skipped: u64,
+}
+
+/// `dir/name` for a remote (always `/`-separated) path.
+pub fn join_remote(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// What copying the local folder `root` would copy. Symlinks are not
+/// followed, so a link loop cannot make a copy run forever.
+pub fn measure_local(root: &Path) -> Result<TreeStats> {
+    let mut stats = TreeStats::default();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        stats.dirs += 1;
+        for e in std::fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))? {
+            let e = e?;
+            let meta = std::fs::symlink_metadata(e.path())?;
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if meta.is_file() {
+                stats.files += 1;
+                stats.bytes += meta.len();
+            } else {
+                stats.skipped += 1;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// What copying the remote folder `root` would copy. Symlinks are not followed.
+pub async fn measure_remote(sftp: &SftpSession, root: &str) -> Result<TreeStats> {
+    let mut stats = TreeStats::default();
+    let mut stack = vec![root.to_string()];
+    while let Some(dir) = stack.pop() {
+        stats.dirs += 1;
+        for e in list(sftp, &dir).await? {
+            match e.kind {
+                EntryKind::Dir => stack.push(join_remote(&dir, &e.name)),
+                EntryKind::File => {
+                    stats.files += 1;
+                    stats.bytes += e.size;
+                }
+                _ => stats.skipped += 1,
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// Copy the local folder `local` to the remote path `remote`, which must not
+/// exist yet. `progress` gets the bytes copied so far across all files.
+/// Symlinks and special files are skipped, never followed.
+pub async fn upload_tree(
+    sftp: &SftpSession,
+    local: &Path,
+    remote: &str,
+    mut progress: impl FnMut(u64),
+) -> Result<TreeStats> {
+    if sftp.try_exists(remote).await.unwrap_or(false) {
+        anyhow::bail!("{remote} already exists on the server; not overwritten");
+    }
+    let mut stats = TreeStats::default();
+    let mut stack = vec![(local.to_path_buf(), remote.to_string())];
+    while let Some((src, dst)) = stack.pop() {
+        sftp.create_dir(&dst)
+            .await
+            .with_context(|| format!("creating {dst}"))?;
+        stats.dirs += 1;
+        let mut entries: Vec<_> = std::fs::read_dir(&src)
+            .with_context(|| format!("listing {}", src.display()))?
+            .collect::<std::io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let meta = std::fs::symlink_metadata(e.path())?;
+            let target = join_remote(&dst, &e.file_name().to_string_lossy());
+            if meta.is_dir() {
+                stack.push((e.path(), target));
+            } else if meta.is_file() {
+                let base = stats.bytes;
+                stats.bytes += upload(sftp, &e.path(), &target, |n| progress(base + n)).await?;
+                stats.files += 1;
+            } else {
+                stats.skipped += 1;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// Copy the remote folder `remote` to the local path `local`, which must not
+/// exist yet. `progress` gets the bytes copied so far across all files.
+/// Symlinks and special files are skipped, never followed.
+pub async fn download_tree(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    mut progress: impl FnMut(u64),
+) -> Result<TreeStats> {
+    if local.exists() {
+        anyhow::bail!("{} already exists; not overwritten", local.display());
+    }
+    let mut stats = TreeStats::default();
+    let mut stack = vec![(remote.to_string(), local.to_path_buf())];
+    while let Some((src, dst)) = stack.pop() {
+        std::fs::create_dir(&dst).with_context(|| format!("creating {}", dst.display()))?;
+        stats.dirs += 1;
+        for e in list(sftp, &src).await? {
+            let from = join_remote(&src, &e.name);
+            if !safe_name(&e.name) {
+                stats.skipped += 1;
+                continue;
+            }
+            let to = dst.join(&e.name);
+            match e.kind {
+                EntryKind::Dir => stack.push((from, to)),
+                EntryKind::File => {
+                    let base = stats.bytes;
+                    stats.bytes += download(sftp, &from, &to, |n| progress(base + n)).await?;
+                    stats.files += 1;
+                }
+                _ => stats.skipped += 1,
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// A name from the server that is safe to create locally: one path
+/// component, no separators, not `.` or `..`.
+fn safe_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
 /// Read at most `max` bytes of a remote file.
 pub async fn read_prefix(sftp: &SftpSession, remote: &str, max: usize) -> Result<(Vec<u8>, bool)> {
     let file = sftp
@@ -333,6 +479,35 @@ pub fn mode_string(mode: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_a_local_tree_without_following_links() {
+        let root = std::env::temp_dir().join(format!("trs-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("top.txt"), b"12345").unwrap();
+        std::fs::write(root.join("a/b/deep.bin"), vec![0u8; 1000]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("a/loop")).unwrap();
+        let s = measure_local(&root).unwrap();
+        assert_eq!((s.files, s.dirs, s.bytes), (2, 3, 1005));
+        #[cfg(unix)]
+        assert_eq!(s.skipped, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_unsafe_remote_names() {
+        assert!(safe_name("file.txt"));
+        assert!(!safe_name(".."));
+        assert!(!safe_name("a/b"));
+        assert!(!safe_name("a\\b"));
+        assert!(!safe_name(""));
+        assert_eq!(join_remote("/home/x", "f"), "/home/x/f");
+        assert_eq!(join_remote("/", "f"), "/f");
+    }
+
     #[test]
     fn mode() {
         assert_eq!(super::mode_string(0o755), "rwxr-xr-x");

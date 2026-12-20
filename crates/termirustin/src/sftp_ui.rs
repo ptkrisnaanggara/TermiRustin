@@ -183,13 +183,33 @@ impl Browser {
         let Some(entry) = self.pane(side).selected().cloned() else {
             return;
         };
-        if entry.kind != EntryKind::File {
-            self.status = "Only files can be copied.".into();
+        let is_dir = entry.kind == EntryKind::Dir && entry.name != "..";
+        if entry.kind != EntryKind::File && !is_dir {
+            self.status = "Only files and folders can be copied.".into();
             return;
         }
         let started = Instant::now();
         let name = entry.name.clone();
-        let total = entry.size;
+        let total = if is_dir {
+            self.status = format!("Measuring {name}/…");
+            let size = match side {
+                Side::Remote => {
+                    sftp::measure_remote(&self.sftp, &join_remote(&self.remote.dir, &name)).await
+                }
+                Side::Local => {
+                    sftp::measure_local(&PathBuf::from(join_local(&self.local.dir, &name)))
+                }
+            };
+            match size {
+                Ok(s) => s.bytes,
+                Err(e) => {
+                    self.status = format!("{e:#}");
+                    return;
+                }
+            }
+        } else {
+            entry.size
+        };
         let mut last_draw = Instant::now();
         let mut draw_progress = |done: u64, terminal: &mut DefaultTerminal, status: &str| {
             if last_draw.elapsed() < Duration::from_millis(100) && done < total {
@@ -220,10 +240,19 @@ impl Browser {
                         format!("{} already exists here; not overwritten.", dst.display());
                     return;
                 }
-                sftp::download(&self.sftp, &src, &dst, |n| {
-                    draw_progress(n, terminal, "Downloading")
-                })
-                .await
+                if is_dir {
+                    sftp::download_tree(&self.sftp, &src, &dst, |n| {
+                        draw_progress(n, terminal, "Downloading")
+                    })
+                    .await
+                    .map(Copied::Tree)
+                } else {
+                    sftp::download(&self.sftp, &src, &dst, |n| {
+                        draw_progress(n, terminal, "Downloading")
+                    })
+                    .await
+                    .map(Copied::File)
+                }
             }
             Side::Local => {
                 let src = PathBuf::from(join_local(&self.local.dir, &name));
@@ -232,20 +261,47 @@ impl Browser {
                     self.status = format!("{dst} already exists on the server; not overwritten.");
                     return;
                 }
-                sftp::upload(&self.sftp, &src, &dst, |n| {
-                    draw_progress(n, terminal, "Uploading")
-                })
-                .await
+                if is_dir {
+                    sftp::upload_tree(&self.sftp, &src, &dst, |n| {
+                        draw_progress(n, terminal, "Uploading")
+                    })
+                    .await
+                    .map(Copied::Tree)
+                } else {
+                    sftp::upload(&self.sftp, &src, &dst, |n| {
+                        draw_progress(n, terminal, "Uploading")
+                    })
+                    .await
+                    .map(Copied::File)
+                }
             }
         };
         self.status = match result {
-            Ok(n) => {
+            Ok(copied) => {
                 let secs = started.elapsed().as_secs_f64().max(0.001);
-                format!(
-                    "Copied {name} ({}, {}/s).",
-                    human_bytes(n as f64),
-                    human_bytes(n as f64 / secs)
-                )
+                match copied {
+                    Copied::File(n) => format!(
+                        "Copied {name} ({}, {}/s).",
+                        human_bytes(n as f64),
+                        human_bytes(n as f64 / secs)
+                    ),
+                    Copied::Tree(t) => {
+                        let mut msg = format!(
+                            "Copied folder {name}/: {} files, {} folders, {} ({}/s).",
+                            t.files,
+                            t.dirs,
+                            human_bytes(t.bytes as f64),
+                            human_bytes(t.bytes as f64 / secs)
+                        );
+                        if t.skipped > 0 {
+                            msg.push_str(&format!(
+                                " {} link(s)/special file(s) skipped.",
+                                t.skipped
+                            ));
+                        }
+                        msg
+                    }
+                }
             }
             Err(e) => format!("{e:#}"),
         };
@@ -327,7 +383,7 @@ impl Browser {
             return;
         }
         let path = join_remote(&self.remote.dir, &entry.name);
-        ratatui::restore();
+        crate::tui::restore();
         let outcome = sftp::edit_remote(&self.sftp, &path, &sftp::editor_command()).await;
         *terminal = crate::tui::reinit();
         self.status = match outcome {
@@ -557,6 +613,12 @@ pub async fn run(
             _ => {}
         }
     }
+}
+
+/// What a copy produced: bytes of one file, or totals for a folder.
+enum Copied {
+    File(u64),
+    Tree(sftp::TreeStats),
 }
 
 #[cfg(test)]

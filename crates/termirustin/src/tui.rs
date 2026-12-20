@@ -1,6 +1,7 @@
 //! Connection manager: browse, search and open saved connections.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -101,7 +102,7 @@ pub async fn run(store: Store) -> Result<()> {
             Action::None => {}
             Action::Quit => break Ok(()),
             Action::Connect(conn) => {
-                ratatui::restore();
+                restore();
                 let outcome = open_shell(&app.store, &conn).await;
                 if outcome.is_err() {
                     pause();
@@ -128,7 +129,7 @@ pub async fn run(store: Store) -> Result<()> {
                 };
             }
             Action::Monitor(conn) => {
-                ratatui::restore();
+                restore();
                 let session = connect(&app.store, &conn).await;
                 terminal = reinit();
                 app.status = match session {
@@ -162,7 +163,39 @@ pub fn reinit() -> ratatui::DefaultTerminal {
         std::io::stdout(),
         crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
     );
+    if MOUSE.load(Ordering::Relaxed) {
+        set_mouse(true);
+    }
     terminal
+}
+
+/// Whether the workspace wants mouse events; [`reinit`] turns them back on.
+static MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// Capture the mouse (and bracketed paste) for the workspace, or give both
+/// back to the terminal.
+pub fn capture_mouse(on: bool) {
+    MOUSE.store(on, Ordering::Relaxed);
+    set_mouse(on);
+}
+
+fn set_mouse(on: bool) {
+    use crossterm::event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    };
+    let mut out = std::io::stdout();
+    let _ = if on {
+        crossterm::execute!(out, EnableBracketedPaste, EnableMouseCapture)
+    } else {
+        crossterm::execute!(out, DisableMouseCapture, DisableBracketedPaste)
+    };
+}
+
+/// Leave the TUI for the plain terminal: also releases the mouse, so a
+/// shell or editor started meanwhile gets normal mouse behaviour.
+pub fn restore() {
+    set_mouse(false);
+    ratatui::restore();
 }
 
 pub fn pause() {

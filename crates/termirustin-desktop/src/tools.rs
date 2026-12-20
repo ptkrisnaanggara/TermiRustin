@@ -414,6 +414,27 @@ pub async fn download(
     }
     let s = session(&app, &name).await?;
     let client = s.sftp().await.map_err(err)?;
+    let is_dir = client
+        .metadata(&remote)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if is_dir {
+        let size = sftp::measure_remote(&client, &remote).await.map_err(err)?;
+        let stats = sftp::download_tree(
+            &client,
+            &remote,
+            &target,
+            progress(&app, &transfer_id, size.bytes),
+        )
+        .await
+        .map_err(err)?;
+        return Ok(tree_summary(
+            "Downloaded",
+            &target.display().to_string(),
+            stats,
+        ));
+    }
     let n = sftp::download(
         &client,
         &remote,
@@ -427,6 +448,24 @@ pub async fn download(
         target.display(),
         monitor::human_bytes(n as f64)
     ))
+}
+
+fn tree_summary(verb: &str, target: &str, s: sftp::TreeStats) -> String {
+    let mut msg = format!(
+        "{verb} folder {target}: {} file{}, {} folder{}, {}",
+        s.files,
+        if s.files == 1 { "" } else { "s" },
+        s.dirs,
+        if s.dirs == 1 { "" } else { "s" },
+        monitor::human_bytes(s.bytes as f64)
+    );
+    if s.skipped > 0 {
+        msg.push_str(&format!(
+            "; {} link(s) or special file(s) skipped",
+            s.skipped
+        ));
+    }
+    msg
 }
 
 /// Copy a local file into a remote directory. Never overwrites.
@@ -444,16 +483,23 @@ pub async fn upload(
         .ok_or("not a file")?
         .to_string_lossy()
         .into_owned();
-    let target = if remote_dir.ends_with('/') {
-        format!("{remote_dir}{file_name}")
-    } else {
-        format!("{remote_dir}/{file_name}")
-    };
-    let total = std::fs::metadata(&local)
-        .map(|m| m.len())
-        .map_err(|e| e.to_string())?;
+    let target = sftp::join_remote(&remote_dir, &file_name);
+    let meta = std::fs::metadata(&local).map_err(|e| e.to_string())?;
     let s = session(&app, &name).await?;
     let client = s.sftp().await.map_err(err)?;
+    if meta.is_dir() {
+        let size = sftp::measure_local(&local).map_err(err)?;
+        let stats = sftp::upload_tree(
+            &client,
+            &local,
+            &target,
+            progress(&app, &transfer_id, size.bytes),
+        )
+        .await
+        .map_err(err)?;
+        return Ok(tree_summary("Uploaded", &target, stats));
+    }
+    let total = meta.len();
     if client.try_exists(&target).await.unwrap_or(false) {
         return Err(format!(
             "{target} already exists on the server; not overwritten"

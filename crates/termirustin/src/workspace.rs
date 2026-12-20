@@ -7,6 +7,10 @@
 //! Alt+d duplicate, Alt+w close, Alt+j history, Alt+s snippets, Alt+k AI
 //! command, Alt+l AI explain, Alt+f files, Alt+m monitor, Alt+r record,
 //! Shift+PgUp/PgDn scroll back, Alt+h help, Alt+q quit.
+//!
+//! The mouse is captured: the wheel scrolls back, dragging selects text and
+//! copies it (OSC 52), a right click pastes it. Programs that ask for the
+//! mouse get it, unless Shift is held.
 
 use std::collections::HashMap;
 use std::num::NonZeroU16;
@@ -14,7 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -85,6 +92,32 @@ struct Tab {
     zmodem: Option<crate::zmodem::Transfer>,
     /// Output held back while asking which file to send.
     zmodem_wait: Option<Vec<u8>>,
+    /// Text selected with the mouse.
+    sel: Option<Selection>,
+}
+
+/// A mouse selection. Lines are counted so that they stay put while the
+/// view scrolls: line = screen row − scrollback offset.
+#[derive(Clone, Copy)]
+struct Selection {
+    anchor: (i64, u16),
+    head: (i64, u16),
+    dragging: bool,
+}
+
+impl Selection {
+    fn ordered(&self) -> ((i64, u16), (i64, u16)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    fn contains(&self, line: i64, col: u16) -> bool {
+        let (a, b) = self.ordered();
+        (line, col) >= a && (line, col) <= b
+    }
 }
 
 impl Tab {
@@ -186,6 +219,10 @@ pub struct Workspace {
     rx: mpsc::UnboundedReceiver<AppEvent>,
     next_id: u64,
     size: (u16, u16),
+    /// Where the terminal is drawn, for mapping mouse positions.
+    body: Rect,
+    /// The last text copied with the mouse; a right click pastes it.
+    clip: String,
 }
 
 impl Workspace {
@@ -202,6 +239,8 @@ impl Workspace {
             rx,
             next_id: 1,
             size: (80, 24),
+            body: Rect::default(),
+            clip: String::new(),
         }
     }
 
@@ -215,9 +254,9 @@ impl Workspace {
         terminal: &mut DefaultTerminal,
         initial: Vec<Connection>,
     ) -> Result<()> {
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+        crate::tui::capture_mouse(true);
         let result = self.run_inner(terminal, initial).await;
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+        crate::tui::capture_mouse(false);
         for tab in &self.tabs {
             let _ = tab.tx.send(TabCmd::Close);
         }
@@ -308,7 +347,7 @@ impl Workspace {
         {
             return Ok(s.clone());
         }
-        ratatui::restore();
+        crate::tui::restore();
         eprintln!("Connecting to {} ({})…", conn.name, conn.destination());
         let result = crate::connect(&self.store, conn).await;
         if let Err(e) = &result {
@@ -316,7 +355,6 @@ impl Workspace {
             crate::tui::pause();
         }
         *terminal = crate::tui::reinit();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
         let session = Arc::new(result?);
         self.sessions.insert(conn.name.clone(), session.clone());
         Ok(session)
@@ -379,6 +417,7 @@ impl Workspace {
             pending_agent: Vec::new(),
             zmodem: None,
             zmodem_wait: None,
+            sel: None,
         });
         self.active = self.tabs.len() - 1;
         self.status.clear();
@@ -394,10 +433,15 @@ impl Workspace {
             AppEvent::Output(id, data) => {
                 let Some(i) = self.tab_index(id) else { return };
                 let tab = &mut self.tabs[i];
-                if let Some(t) = &tab.zmodem {
-                    t.feed(&data);
-                    return;
-                }
+                let data = match &tab.zmodem {
+                    Some(t) if !t.finished() => {
+                        t.feed(&data);
+                        return;
+                    }
+                    // The transfer is over: this is the shell again.
+                    Some(_) => crate::zmodem::after_transfer(&data).to_vec(),
+                    None => data,
+                };
                 if let Some(held) = tab.zmodem_wait.as_mut() {
                     held.extend_from_slice(&data);
                     return;
@@ -580,7 +624,134 @@ impl Workspace {
                 }
                 Action::None
             }
+            Event::Mouse(m) => {
+                if self.overlay.is_none() {
+                    self.on_mouse(m);
+                }
+                Action::None
+            }
             _ => Action::None,
+        }
+    }
+
+    /// Mouse: the wheel scrolls back, dragging selects and copies, a right
+    /// click pastes. Programs that ask for the mouse (vim, htop, tmux…) get
+    /// it instead, unless Shift is held.
+    fn on_mouse(&mut self, m: MouseEvent) {
+        let body = self.body;
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let inside = body.width > 0
+            && m.column >= body.x
+            && m.column < body.right()
+            && m.row >= body.y
+            && m.row < body.bottom();
+        let row = m.row.clamp(body.y, body.bottom().max(body.y + 1) - 1) - body.y;
+        let col = m.column.clamp(body.x, body.right().max(body.x + 1) - 1) - body.x;
+        let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+        let live = tab.ended.is_none() && tab.zmodem.is_none();
+        let screen = tab.parser.screen();
+        if live && !shift && tab.scroll == 0 && inside {
+            let mode = screen.mouse_protocol_mode();
+            if let Some(bytes) = encode_mouse(&m, row, col, mode, screen.mouse_protocol_encoding())
+            {
+                tab.sel = None;
+                tab.send(bytes);
+                return;
+            }
+            if mode != vt100::MouseProtocolMode::None {
+                return;
+            }
+        }
+        let wheel = |tab: &mut Tab, up: bool| {
+            if tab.parser.screen().alternate_screen() {
+                // Full-screen programs without mouse support (less, man):
+                // the wheel moves like the arrow keys, as in most terminals.
+                if live {
+                    let app = tab.parser.screen().application_cursor();
+                    let key = if app { "\x1bO" } else { "\x1b[" };
+                    let arrow = format!("{key}{}", if up { 'A' } else { 'B' }).repeat(3);
+                    tab.send(arrow.into_bytes());
+                }
+                return;
+            }
+            let n = if up {
+                tab.scroll + 3
+            } else {
+                tab.scroll.saturating_sub(3)
+            };
+            tab.parser.screen_mut().set_scrollback(n);
+            tab.scroll = tab.parser.screen().scrollback();
+        };
+        match m.kind {
+            MouseEventKind::ScrollUp if inside => wheel(tab, true),
+            MouseEventKind::ScrollDown if inside => wheel(tab, false),
+            MouseEventKind::Down(MouseButton::Left) if inside => {
+                let at = (row as i64 - tab.scroll as i64, col);
+                tab.sel = Some(Selection {
+                    anchor: at,
+                    head: at,
+                    dragging: true,
+                });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(sel) = tab.sel.filter(|s| s.dragging) else {
+                    return;
+                };
+                // Dragging past the top or bottom edge scrolls the view.
+                if m.row < body.y && !tab.parser.screen().alternate_screen() {
+                    tab.parser.screen_mut().set_scrollback(tab.scroll + 1);
+                    tab.scroll = tab.parser.screen().scrollback();
+                } else if m.row >= body.bottom() && tab.scroll > 0 {
+                    tab.parser.screen_mut().set_scrollback(tab.scroll - 1);
+                    tab.scroll = tab.parser.screen().scrollback();
+                }
+                tab.sel = Some(Selection {
+                    head: (row as i64 - tab.scroll as i64, col),
+                    ..sel
+                });
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(mut sel) = tab.sel.filter(|s| s.dragging) else {
+                    return;
+                };
+                if sel.anchor == sel.head {
+                    tab.sel = None;
+                    return;
+                }
+                sel.dragging = false;
+                tab.sel = Some(sel);
+                let text = selected_text(tab, &sel);
+                if text.is_empty() {
+                    return;
+                }
+                copy_to_clipboard(&text);
+                self.status = format!(
+                    "Copied {} characters. Right click pastes them.",
+                    text.chars().count()
+                );
+                self.clip = text;
+            }
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle) if inside && live => {
+                if self.clip.is_empty() {
+                    self.status = "Nothing copied yet: drag over text to copy it.".into();
+                    return;
+                }
+                let text = self.clip.replace("\r\n", "\r").replace('\n', "\r");
+                let data = if tab.parser.screen().bracketed_paste() {
+                    format!("\x1b[200~{text}\x1b[201~")
+                } else {
+                    text
+                };
+                tab.sel = None;
+                if tab.scroll != 0 {
+                    tab.scroll = 0;
+                    tab.parser.screen_mut().set_scrollback(0);
+                }
+                tab.feed_input(data.as_bytes());
+            }
+            _ => {}
         }
     }
 
@@ -731,6 +902,7 @@ impl Workspace {
         }
         let app_cursor = tab.parser.screen().application_cursor();
         if let Some(bytes) = encode_key(&key, app_cursor) {
+            tab.sel = None;
             if tab.scroll != 0 {
                 tab.scroll = 0;
                 tab.parser.screen_mut().set_scrollback(0);
@@ -1154,6 +1326,7 @@ impl Workspace {
             Constraint::Length(1),
         ])
         .areas(f.area());
+        self.body = body;
 
         // Follow the window size.
         let size = (body.width.max(2), body.height.max(2));
@@ -1198,6 +1371,9 @@ impl Workspace {
         match self.tabs.get(self.active) {
             Some(tab) => {
                 render_screen(tab.parser.screen(), body, f.buffer_mut());
+                if let Some(sel) = &tab.sel {
+                    highlight(sel, tab.scroll, tab.parser.screen(), body, f.buffer_mut());
+                }
                 let screen = tab.parser.screen();
                 if tab.ended.is_some() {
                     let msg = format!(
@@ -1366,7 +1542,12 @@ const HELP: &[(&str, &str)] = &[
     ("Alt+f", "file browser (SFTP, two panes)"),
     ("Alt+m", "server monitor"),
     ("Alt+r", "start / stop recording this tab"),
-    ("Shift+PgUp/PgDn", "scroll back"),
+    ("Shift+PgUp/PgDn", "scroll back (or the mouse wheel)"),
+    (
+        "Mouse drag",
+        "select and copy text (Shift: even in vim/htop)",
+    ),
+    ("Right click", "paste the copied text"),
     (
         "rz / sz",
         "on the server: upload / download via local lrzsz",
@@ -1565,6 +1746,137 @@ async fn pump(
     let _ = tx.send(AppEvent::Closed(id, exit));
 }
 
+/// Show the selection in reverse video.
+fn highlight(
+    sel: &Selection,
+    scroll: usize,
+    screen: &vt100::Screen,
+    area: Rect,
+    buf: &mut ratatui::buffer::Buffer,
+) {
+    let (rows, cols) = screen.size();
+    for row in 0..rows.get().min(area.height) {
+        let line = row as i64 - scroll as i64;
+        for col in 0..cols.get().min(area.width) {
+            if sel.contains(line, col)
+                && let Some(cell) = buf.cell_mut((area.x + col, area.y + row))
+            {
+                cell.modifier ^= Modifier::REVERSED;
+            }
+        }
+    }
+}
+
+/// The selected text, including lines scrolled out of view. Wrapped rows
+/// join without a line break; trailing blanks are dropped.
+fn selected_text(tab: &mut Tab, sel: &Selection) -> String {
+    let ((l0, c0), (l1, c1)) = sel.ordered();
+    let keep = tab.scroll;
+    let mut out = String::new();
+    for line in l0..=l1 {
+        // Scroll so that this line is on screen.
+        let want = if line < 0 { (-line) as usize } else { 0 };
+        let screen = tab.parser.screen_mut();
+        screen.set_scrollback(want);
+        let row = line + screen.scrollback() as i64;
+        let (rows, cols) = screen.size();
+        if row < 0 || row >= rows.get() as i64 {
+            continue;
+        }
+        let row = row as u16;
+        let from = if line == l0 { c0 } else { 0 };
+        let to = if line == l1 {
+            c1.saturating_add(1).min(cols.get())
+        } else {
+            cols.get()
+        };
+        let text: String = screen
+            .rows(from, to.saturating_sub(from))
+            .nth(row as usize)
+            .unwrap_or_default();
+        out.push_str(text.trim_end());
+        if line != l1 && !screen.row_wrapped(row) {
+            out.push('\n');
+        }
+    }
+    tab.parser.screen_mut().set_scrollback(keep);
+    out
+}
+
+/// Put text on the clipboard of the terminal the user is sitting at (OSC 52;
+/// works across SSH as well, where the terminal supports it).
+fn copy_to_clipboard(text: &str) {
+    use base64::Engine;
+    use std::io::Write;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{b64}\x07");
+    let _ = out.flush();
+}
+
+/// The bytes an xterm sends for a mouse event, for a program that asked for
+/// the mouse with the given mode; `None` when the mode does not report it.
+fn encode_mouse(
+    m: &MouseEvent,
+    row: u16,
+    col: u16,
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    use vt100::MouseProtocolMode as Mode;
+    if mode == Mode::None {
+        return None;
+    }
+    let button = |b: MouseButton| match b {
+        MouseButton::Left => 0u8,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    };
+    let (mut code, release) = match m.kind {
+        MouseEventKind::Down(b) => (button(b), false),
+        MouseEventKind::Up(b) if mode != Mode::Press => (button(b), true),
+        MouseEventKind::Drag(b) if matches!(mode, Mode::ButtonMotion | Mode::AnyMotion) => {
+            (button(b) + 32, false)
+        }
+        MouseEventKind::Moved if mode == Mode::AnyMotion => (3 + 32, false),
+        MouseEventKind::ScrollUp => (64, false),
+        MouseEventKind::ScrollDown => (65, false),
+        _ => return None,
+    };
+    if m.modifiers.contains(KeyModifiers::SHIFT) {
+        code += 4;
+    }
+    if m.modifiers.contains(KeyModifiers::ALT) {
+        code += 8;
+    }
+    if m.modifiers.contains(KeyModifiers::CONTROL) {
+        code += 16;
+    }
+    let (x, y) = (col as u32 + 1, row as u32 + 1);
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => {
+            Some(format!("\x1b[<{code};{x};{y}{}", if release { 'm' } else { 'M' }).into_bytes())
+        }
+        _ => {
+            // The old encoding has no button for a release: it says "3".
+            let code = if release { 3 + (code & !3) } else { code };
+            let mut out = b"\x1b[M".to_vec();
+            out.push(32 + code);
+            for v in [x, y] {
+                let v = 32 + v;
+                if encoding == vt100::MouseProtocolEncoding::Utf8 {
+                    let ch = char::from_u32(v.min(2047))?;
+                    let mut b = [0; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
+                } else {
+                    out.push(u8::try_from(v.min(255)).ok()?);
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
 /// The bytes an xterm sends for a key.
 pub fn encode_key(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
     let m = key.modifiers;
@@ -1675,13 +1987,72 @@ pub async fn open(store: Store, targets: Vec<String>) -> Result<()> {
     let _link = link(ws.sender()).await;
     let mut terminal = ratatui::init();
     let result = ws.run(&mut terminal, initial).await;
-    ratatui::restore();
+    crate::tui::restore();
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mouse(kind: MouseEventKind, modifiers: KeyModifiers) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn encodes_mouse_like_xterm() {
+        use vt100::{MouseProtocolEncoding as E, MouseProtocolMode as M};
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), KeyModifiers::NONE);
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), KeyModifiers::NONE);
+        let drag = mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            KeyModifiers::CONTROL,
+        );
+        let wheel = mouse(MouseEventKind::ScrollDown, KeyModifiers::NONE);
+        assert_eq!(encode_mouse(&down, 4, 9, M::None, E::Sgr), None);
+        assert_eq!(
+            encode_mouse(&down, 4, 9, M::PressRelease, E::Sgr).unwrap(),
+            b"\x1b[<0;10;5M"
+        );
+        assert_eq!(
+            encode_mouse(&up, 4, 9, M::PressRelease, E::Sgr).unwrap(),
+            b"\x1b[<0;10;5m"
+        );
+        assert_eq!(encode_mouse(&up, 4, 9, M::Press, E::Sgr), None);
+        assert_eq!(encode_mouse(&drag, 0, 0, M::PressRelease, E::Sgr), None);
+        assert_eq!(
+            encode_mouse(&drag, 0, 0, M::ButtonMotion, E::Sgr).unwrap(),
+            b"\x1b[<48;1;1M"
+        );
+        assert_eq!(
+            encode_mouse(&up, 0, 0, M::PressRelease, E::Default).unwrap(),
+            b"\x1b[M#!!"
+        );
+        assert_eq!(
+            encode_mouse(&wheel, 1, 2, M::Press, E::Default).unwrap(),
+            b"\x1b[Ma#\""
+        );
+    }
+
+    #[test]
+    fn selection_orders_and_contains() {
+        let sel = Selection {
+            anchor: (3, 5),
+            head: (1, 2),
+            dragging: false,
+        };
+        assert_eq!(sel.ordered(), ((1, 2), (3, 5)));
+        assert!(sel.contains(1, 2));
+        assert!(sel.contains(2, 0));
+        assert!(sel.contains(3, 5));
+        assert!(!sel.contains(3, 6));
+        assert!(!sel.contains(1, 1));
+    }
 
     fn k(code: KeyCode, m: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, m)

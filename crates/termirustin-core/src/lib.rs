@@ -22,6 +22,7 @@ pub mod ssh;
 pub mod sshconfig;
 pub mod sync;
 pub mod traffic;
+pub mod zmodem;
 
 pub use profile::{Connection, Store};
 pub use ssh::{ExecOutput, HostKeyPolicy, Prompter, SshSession};

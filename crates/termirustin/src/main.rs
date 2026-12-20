@@ -8,7 +8,7 @@ mod sftp_ui;
 mod shell;
 mod tui;
 mod workspace;
-mod zmodem;
+use termirustin_core::zmodem;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -658,7 +658,7 @@ async fn run(cli: Cli) -> Result<()> {
                 conn.traffic_quota.clone(),
             )
             .await;
-            ratatui::restore();
+            crate::tui::restore();
             r
         }
 

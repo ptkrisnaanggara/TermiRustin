@@ -24,8 +24,21 @@ pub enum Direction {
 const ZRQINIT: &[u8] = b"**\x18B00";
 const ZRINIT: &[u8] = b"**\x18B01";
 
+/// ZFIN hex header: the end-of-session handshake, sent by both sides.
+const ZFIN: &[u8] = b"**\x18B08";
+
 /// Eight CAN then eight backspaces: aborts a ZMODEM session.
 pub const CANCEL: &[u8] = b"\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\x08\x08\x08";
+
+fn contains(data: &[u8], pat: &[u8]) -> bool {
+    data.windows(pat.len()).any(|w| w == pat)
+}
+
+/// Server output right after a transfer: drop a leading "OO" (the sender's
+/// "over and out"), the rest is the shell again.
+pub fn after_transfer(data: &[u8]) -> &[u8] {
+    data.strip_prefix(b"OO").unwrap_or(data)
+}
 
 /// Find the start of a ZMODEM session in terminal output.
 pub fn detect(data: &[u8]) -> Option<(Direction, usize)> {
@@ -46,6 +59,7 @@ pub enum Event {
 /// A running local `rz` or `sz`.
 pub struct Transfer {
     input: mpsc::UnboundedSender<Vec<u8>>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
     kill: Option<tokio::sync::oneshot::Sender<()>>,
     pub direction: Direction,
     pub dir: PathBuf,
@@ -55,6 +69,12 @@ impl Transfer {
     /// Bytes from the server for the local tool.
     pub fn feed(&self, data: &[u8]) {
         let _ = self.input.send(data.to_vec());
+    }
+
+    /// True once the closing handshake is done: what the server sends from
+    /// now on (its prompt) belongs on the screen again, not to lrzsz.
+    pub fn finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn cancel(&mut self) {
@@ -117,6 +137,7 @@ pub fn start(
     let mut stderr = child.stderr.take().expect("piped");
 
     let (input, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(async move {
         while let Some(data) = input_rx.recv().await {
             if stdin.write_all(&data).await.is_err() {
@@ -125,13 +146,40 @@ pub fn start(
             let _ = stdin.flush().await;
         }
     });
+    let done = finished.clone();
+    let to_tool = input.clone();
     tokio::spawn(async move {
+        use std::sync::atomic::Ordering;
         let mut buf = vec![0u8; 32 * 1024];
+        let mut saw_fin = false;
         while let Ok(n) = stdout.read(&mut buf).await {
             if n == 0 {
                 break;
             }
-            to_remote(buf[..n].to_vec());
+            let chunk = &buf[..n];
+            if done.load(Ordering::SeqCst) {
+                // Retries of the closing handshake would land in the
+                // server's shell as typed text: drop them.
+                continue;
+            }
+            to_remote(chunk.to_vec());
+            if contains(chunk, ZFIN) {
+                saw_fin = true;
+            }
+            let closed = match direction {
+                // Our rz answered the server's ZFIN: the server's sz is done.
+                // Many sz builds exit without the final "OO", so give rz its
+                // "over and out" ourselves and let it exit cleanly.
+                Direction::Receive => saw_fin,
+                // Our sz sent "OO" after the ZFIN exchange.
+                Direction::Send => saw_fin && contains(chunk, b"OO"),
+            };
+            if closed {
+                done.store(true, Ordering::SeqCst);
+                if direction == Direction::Receive {
+                    let _ = to_tool.send(b"OO".to_vec());
+                }
+            }
         }
     });
     let events = std::sync::Arc::new(events);
@@ -174,6 +222,7 @@ pub fn start(
     });
     Ok(Transfer {
         input,
+        finished,
         kill: Some(kill),
         direction,
         dir: download_dir.to_path_buf(),
@@ -183,6 +232,13 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_over_and_out() {
+        assert_eq!(after_transfer(b"OOtester@vm:~$ "), b"tester@vm:~$ ");
+        assert_eq!(after_transfer(b"prompt"), b"prompt");
+        assert!(contains(b"x**\x18B0800000000022d", ZFIN));
+    }
 
     #[test]
     fn detects_headers() {

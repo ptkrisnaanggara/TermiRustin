@@ -17,8 +17,8 @@ dan open source.
 |---|---|---|
 | Pengelola koneksi (TUI) | `termirustin` | Daftar, cari (`/`), favorit (`f`), grup, tag, buka di workspace (Enter), shell biasa (`s`), monitor (`m`), izin agen (`a`) |
 | Workspace (tab) | `ws [NAMA...]` | Beberapa shell dalam tab di satu jendela, dengan emulator terminal, scrollback, riwayat, snippet, AI, file browser, monitor, dan rekaman per tab. Lihat [Workspace](#workspace) |
-| File browser dua panel | `Alt+f` di workspace | Komputer ini di kiri, server di kanan: salin dua arah dengan progres, edit file remote, buat/hapus folder |
-| Transfer `rz`/`sz` | ketik `rz` atau `sz FILE` di tab | ZMODEM lewat lrzsz lokal: unduhan masuk ke folder Downloads, unggahan memilih file lokal |
+| File browser dua panel | `Alt+f` di workspace | Komputer ini di kiri, server di kanan: salin file **atau seluruh folder** dua arah dengan progres, edit file remote, buat/hapus folder |
+| Transfer `rz`/`sz` | ketik `rz` atau `sz FILE` di tab (workspace dan aplikasi desktop) | ZMODEM lewat lrzsz lokal: unduhan masuk ke folder Downloads, unggahan memilih file lokal |
 | Profil | `add`, `ls`, `rm`, `fav` | Disimpan di `connections.toml`. **Tidak pernah menyimpan password** |
 | Impor | `import` | Dari `~/.ssh/config` (Host, HostName, User, Port, IdentityFile, ProxyJump) |
 | Terminal | `connect NAMA [--record]` | Shell interaktif dengan PTY, ikut resize, exit code diteruskan |
@@ -107,10 +107,15 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   `{{placeholder}}`), `K` perintah dari AI (dimasukkan ke prompt, tidak dijalankan), `L` panel
   **Terminal AI Assistant** (Diagnose Error, Summarize, Explain, dan tanya perintah), `C`/`V` salin/tempel,
   **Record**. `Ctrl/⌘+1..9` pindah tab, `Ctrl+Shift+T`/`⌘T` tab baru, `Ctrl+Shift+W`/`⌘W` tutup tab.
+- **Split view**: tombol **Split** atau `Ctrl+Shift+D`/`⌘D` menampilkan dua terminal berdampingan
+  (tab berikutnya, atau tab baru ke server yang sama). Klik panel untuk memindah fokus.
+- **`rz`/`sz` di tab terminal**: `sz FILE` di server menyimpan file ke folder Downloads; `rz` membuka
+  dialog pilih file. Progres tampil di atas terminal, dengan tombol Cancel.
 - **Prompt aman**: password dan kode 2FA ditanyakan di dialog dan tidak disimpan; host key yang belum
   dikenal ditampilkan dengan fingerprint dan harus dikonfirmasi.
 - **Files**: dua panel (komputer ini ↔ server) dengan kolom izin, daftar transfer, *drag & drop* untuk
-  upload, buat folder, hapus, dan edit file teks remote langsung di aplikasi.
+  upload, buat folder, hapus, dan edit file teks remote langsung di aplikasi. Folder disalin beserta
+  seluruh isinya; symlink dilewati, dan folder tujuan yang sudah ada tidak ditimpa.
 - **Containers** (start/stop/restart, log, Compose) dengan pesan jelas kalau Docker tidak ada atau tanpa izin,
   **Security** (audit log SSH), **Network Monitor** (grafik 1 jam / 24 jam / 7 hari).
 - **Logs**: rekaman terenkripsi dikelompokkan per tanggal, pemutar dengan play/pause, geser waktu,
@@ -139,8 +144,16 @@ tombol Ctrl tetap sampai ke shell:
 | `Alt+f` | file browser dua panel (SFTP) |
 | `Alt+m` | dashboard monitor server |
 | `Alt+r` | mulai / hentikan rekaman tab ini (terenkripsi bila ada vault) |
-| `Shift+PgUp` / `Shift+PgDn` | scrollback |
+| `Shift+PgUp` / `Shift+PgDn`, roda mouse | scrollback |
+| drag mouse | pilih teks dan salin ke clipboard (OSC 52) |
+| klik kanan | tempel teks yang terakhir disalin |
 | `Alt+h` / `Alt+q` | bantuan / keluar |
+
+Program yang memakai mouse sendiri (`vim` dengan `mouse=a`, `htop`, `tmux`) tetap menerima klik dan
+roda mouse; tahan `Shift` untuk memilih teks di atasnya. Di `less`/`man`, roda mouse menggulir seperti
+tombol panah. Clipboard lewat OSC 52 didukung di kebanyakan terminal (iTerm2: aktifkan *Applications in
+terminal may access clipboard*; tmux: `set -g set-clipboard on`). Kalau terminal Anda tidak mendukungnya,
+klik kanan tetap menempelkan teks yang disalin.
 
 Shell yang berakhir tetap terlihat: Enter menyambung ulang. `rz`/`sz` butuh lrzsz terpasang di
 komputer ini dan di server.
@@ -235,13 +248,6 @@ crates/
 
 `cargo build` dan `cargo test` di root hanya membangun core dan CLI, supaya tidak butuh WebKitGTK.
 Aplikasi desktop dibangun dengan `cargo build -p termirustin-desktop`.
-
-## Belum ada (roadmap)
-
-- Aplikasi mobile (iOS/Android)
-- Di aplikasi desktop: rz/sz di tab terminal, dan split view (sekarang satu terminal per tab)
-- Seleksi teks dan scrollback dengan mouse di dalam workspace (sekarang pakai seleksi bawaan terminal Anda)
-- Salin folder secara rekursif di file browser (sekarang per file)
 
 ## Lisensi
 

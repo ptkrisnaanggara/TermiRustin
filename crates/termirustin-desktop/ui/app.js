@@ -141,6 +141,7 @@ const ICONS = {
   cloud: '<path d="M7 18a4 4 0 0 1-.5-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M4.2 6.6l2 1.2M17.8 16.2l2 1.2M4.2 17.4l2-1.2M17.8 7.8l2-1.2"/><circle cx="12" cy="12" r="7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  columns: '<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/>',
   download: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/>',
   upload: '<path d="M12 20V9M7.5 13.5 12 9l4.5 4.5M5 5h14"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
@@ -907,6 +908,8 @@ function editConnection(c) {
 const term = {
   tabs: [],
   active: null,
+  /** The tab shown next to the active one in split view, or null. */
+  split: null,
   next: 1,
   el: null,
   bar: null,
@@ -932,6 +935,7 @@ const sections = {
     show() {
       head([icon("terminal", "lg"), "Terminal"], [
         h("button", { class: "ghost", title: `New terminal for the selected server (${isMac ? "⌘T" : "Ctrl+Shift+T"})`, onclick: () => state.selected && openTerminal(state.selected) }, icon("plus"), "New"),
+        h("button", { class: "ghost" + (term.split ? " active" : ""), title: `Split view: two tabs side by side (${isMac ? "⌘D" : "Ctrl+Shift+D"})`, onclick: async () => { await toggleSplit(); sections.terminal.show(); } }, icon("columns"), "Split"),
         h("button", { class: "ghost" + (term.ai.open ? " active" : ""), title: `AI assistant (${MOD}L)`, onclick: () => toggleAi() }, icon("sparkles"), "AI"),
       ]);
       renderTerminalEmpty();
@@ -955,7 +959,7 @@ function renderTerminalEmpty() {
 
 function renderTabs() {
   fill(term.bar, term.tabs.map((t) => h("div", {
-    class: "tab" + (t.id === term.active ? " active" : "") + (t.ended ? " ended" : ""),
+    class: "tab" + (t.id === term.active ? " active" : "") + (t.id === term.split ? " paired" : "") + (t.ended ? " ended" : ""),
     role: "tab",
     title: `${t.title} — ${(conn(t.conn) || {}).destination || ""}`,
     onclick: () => activateTab(t.id),
@@ -970,14 +974,45 @@ function renderTabs() {
 }
 
 function activateTab(id) {
+  // In split view, focusing the other pane swaps which one is active.
+  if (term.split && id === term.split) term.split = term.active;
   term.active = id;
-  for (const t of term.tabs) t.pane.classList.toggle("active", t.id === id);
+  if (term.split === id) term.split = null;
+  layoutPanes();
   renderTabs();
+  for (const t of term.tabs) if (t.id === term.split && t.onShow) t.onShow(false);
   const t = activeTerm();
   if (t) {
     if (t.onShow) t.onShow();
     if (t.conn !== state.selected && conn(t.conn)) { state.selected = t.conn; renderList(); }
   }
+}
+
+function layoutPanes() {
+  for (const t of term.tabs) {
+    t.pane.classList.toggle("active", t.id === term.active);
+    t.pane.classList.toggle("second", t.id === term.split);
+  }
+  term.area.classList.toggle("split", !!term.split);
+}
+
+/** Show the active tab and another one side by side, or go back to one pane. */
+async function toggleSplit() {
+  if (term.split) { term.split = null; layoutPanes(); renderTabs(); const t = activeTerm(); if (t && t.onShow) t.onShow(); return; }
+  const cur = activeTerm();
+  if (!cur) return;
+  const i = term.tabs.indexOf(cur);
+  const other = term.tabs.slice(i + 1).concat(term.tabs.slice(0, i).reverse()).find((t) => !t.ended);
+  if (other) {
+    term.split = other.id;
+  } else {
+    const t = await openTerminal(cur.conn, { background: true });
+    if (!t) return;
+    term.split = t.id;
+  }
+  layoutPanes();
+  renderTabs();
+  for (const t of [cur, ...term.tabs.filter((x) => x.id === term.split)]) if (t.onShow) t.onShow(t === cur);
 }
 
 function closeTab(id) {
@@ -987,10 +1022,17 @@ function closeTab(id) {
   if (t.dispose) t.dispose();
   t.pane.remove();
   term.tabs.splice(i, 1);
+  if (term.split === id) { term.split = null; layoutPanes(); }
   if (term.active === id) {
-    const n = term.tabs[Math.max(0, i - 1)];
-    term.active = n ? n.id : null;
-    if (n) activateTab(n.id);
+    if (term.split) {
+      const keep = term.split;
+      term.split = null;
+      activateTab(keep);
+    } else {
+      const n = term.tabs[Math.max(0, i - 1)];
+      term.active = n ? n.id : null;
+      if (n) activateTab(n.id);
+    }
   }
   renderTabs();
   renderTerminalEmpty();
@@ -1026,10 +1068,12 @@ async function openTerminal(name, opts = {}) {
   term.tabs.push(tab);
   renderTerminalEmpty();
   xt.open(host);
-  const refit = () => { if (pane.classList.contains("active") && state.section === "terminal") { try { fit.fit(); } catch (_) {} } };
+  const refit = () => { if ((pane.classList.contains("active") || pane.classList.contains("second")) && state.section === "terminal") { try { fit.fit(); } catch (_) {} } };
   const ro = new ResizeObserver(refit);
   ro.observe(host);
-  tab.onShow = () => setTimeout(() => { refit(); xt.focus(); }, 0);
+  tab.onShow = (focus = true) => setTimeout(() => { refit(); if (focus) xt.focus(); }, 0);
+  // Clicking into the other pane of a split makes it the active tab.
+  pane.addEventListener("mousedown", () => { if (term.active !== tab.id) activateTab(tab.id); }, true);
   tab.dispose = () => { ro.disconnect(); if (tab.termId) invoke("term_close", { id: tab.termId }); xt.dispose(); };
   if (!opts.background || !term.active) activateTab(tab.id); else renderTabs();
 
@@ -1042,6 +1086,8 @@ async function openTerminal(name, opts = {}) {
     const k = e.key.toLowerCase();
     const map = { j: termHistory, s: termSnippet, k: termAi, l: () => toggleAi(), c: copySel, v: pasteInto };
     if (map[k]) { e.preventDefault(); map[k](tab); return false; }
+    // New tab, close tab and split are handled by the window; never send them to the shell.
+    if (["t", "w", "d"].includes(k)) return false;
     return true;
   });
   xt.onData((data) => { if (tab.termId && !tab.ended) invoke("term_write", { id: tab.termId, data }); });
@@ -1062,6 +1108,30 @@ async function openTerminal(name, opts = {}) {
   channel.onmessage = (ev) => {
     if (ev.kind === "data") xt.write(b64ToBytes(ev.data));
     else if (ev.kind === "exit") ended(ev.code);
+    else if (ev.kind === "transfer") zmodemEvent(ev);
+  };
+  // rz/sz: a bar above the terminal while a transfer runs.
+  let zbar = null;
+  const zText = h("span", { class: "z-text" });
+  const zmodemEvent = async (ev) => {
+    if (ev.stage === "pick") {
+      const picked = await dialog.open({ multiple: true, directory: false, title: `Files to send to ${name} (rz)` });
+      const files = picked === null ? null : [].concat(picked).map((p) => (typeof p === "string" ? p : p.path));
+      call("term_zmodem", { id: tab.termId, files: files && files.length ? files : null, cancel: false }).catch((e) => toast(e.message, "bad"));
+      tab.term.focus();
+      return;
+    }
+    if (ev.stage === "done") {
+      if (zbar) { zbar.remove(); zbar = null; }
+      toast(ev.text, ev.ok ? "ok" : "bad");
+      return;
+    }
+    if (!zbar) {
+      zbar = h("div", { class: "z-bar" }, icon(ev.text.startsWith("Sending") ? "upload" : "download"), zText, h("span", { class: "spacer" }),
+        h("button", { class: "small", onclick: () => call("term_zmodem", { id: tab.termId, files: null, cancel: true }) }, "Cancel"));
+      wrap.prepend(zbar);
+    }
+    zText.textContent = (ev.stage === "progress" ? "rz/sz: " : "") + ev.text;
   };
   const ended = (code) => {
     if (tab.ended) return;
@@ -1287,8 +1357,8 @@ function buildFiles(name) {
   f.local = local; f.remote = remote;
   const transfersEl = h("div", { class: "transfers card" });
   const mid = h("div", { class: "row nowrap", style: "justify-content:center; padding:10px 0 0" },
-    h("button", { title: "Upload the selected local file", onclick: () => copy("up") }, icon("upload"), "Upload"),
-    h("button", { title: "Download the selected remote file", onclick: () => copy("down") }, icon("download"), "Download"));
+    h("button", { title: "Upload the selected local file or folder (folders are copied with everything inside)", onclick: () => copy("up") }, icon("upload"), "Upload"),
+    h("button", { title: "Download the selected remote file or folder (folders are copied with everything inside)", onclick: () => copy("down") }, icon("download"), "Download"));
   f.el = h("div", { style: "display:flex; flex-direction:column; flex:1; min-height:0" },
     h("div", { class: "files" }, local.el, remote.el), mid, transfersEl);
   f.dropTarget = remote.el;
@@ -1331,7 +1401,7 @@ function buildFiles(name) {
   function renderTransfers() {
     if (!f.transfers.length) {
       fill(transfersEl, h("div", { class: "card-head", style: "margin:0" }, icon("download"), h("h2", {}, "Transfers"), h("span", { class: "spacer" }),
-        h("span", { class: "faint" }, "Select a file and press Upload or Download, or drop files on the server pane.")));
+        h("span", { class: "faint" }, "Select a file or folder and press Upload or Download, or drop files and folders on the server pane.")));
       return;
     }
     fill(transfersEl,
@@ -1339,7 +1409,9 @@ function buildFiles(name) {
         h("button", { class: "link", onclick: () => { f.transfers = f.transfers.filter((t) => t.state === "running"); renderTransfers(); } }, "Clear finished")),
       f.transfers.slice(-6).reverse().map((t) => h("div", { class: "transfer" },
         icon(t.dir === "up" ? "upload" : "download"),
-        h("span", { class: "n", title: t.label }, t.label),
+        h("span", { class: "n", title: t.message || t.label }, t.label,
+          // Folders: what was copied ("3 files, 2 folders, 1.2 MB; 1 link skipped").
+          t.state === "done" && / folder /.test(t.message || "") ? h("span", { class: "faint" }, " — " + t.message.split(": ").slice(1).join(": ")) : null),
         h("div", { class: "bar" + (t.state === "done" ? " ok" : t.state === "error" ? " bad" : "") }, h("i", { id: t.id, style: `width:${t.state === "running" ? t.pct || 0 : 100}%` })),
         h("span", { class: "s " + (t.state === "done" ? "ok" : t.state === "error" ? "bad" : ""), title: t.message || "" },
           t.state === "done" ? (t.dir === "up" ? "Uploaded" : "Downloaded") : t.state === "error" ? "Failed" : `${Math.round(t.pct || 0)}%`))));
@@ -1367,9 +1439,9 @@ function buildFiles(name) {
   async function copy(dir) {
     const src = dir === "up" ? local : remote;
     const e = selected(src);
-    if (!e || e.kind !== "file") { toast("Select a file first (folders are copied one file at a time).", "bad"); return; }
+    if (!e || e.name === ".." || (e.kind !== "file" && e.kind !== "dir")) { toast("Select a file or folder first.", "bad"); return; }
     if (dir === "up") await f.uploadPaths([joinLocal(local.path, e.name)]);
-    else await transfer("down", `${e.name} → ${local.path}`, (id) => call("download", { name, remote: joinRemote(remote.path, e.name), localDir: local.path, total: e.size, transferId: id }), local);
+    else await transfer("down", `${e.name}${e.kind === "dir" ? "/" : ""} → ${local.path}`, (id) => call("download", { name, remote: joinRemote(remote.path, e.name), localDir: local.path, total: e.size, transferId: id }), local);
   }
   async function mkdir(p) {
     const n = await askText({ title: "New folder", label: `In ${p.path}` });
@@ -1967,7 +2039,7 @@ sections.settings = {
       h("div", { class: "card" },
         h("div", { class: "card-head" }, icon("terminal"), h("h2", {}, "Keyboard")),
         h("div", { class: "grid2" },
-          [["New terminal", isMac ? "⌘T" : "Ctrl+Shift+T"], ["Close tab", isMac ? "⌘W" : "Ctrl+Shift+W"], ["Switch tab", isMac ? "⌘1…9" : "Ctrl+1…9"],
+          [["New terminal", isMac ? "⌘T" : "Ctrl+Shift+T"], ["Close tab", isMac ? "⌘W" : "Ctrl+Shift+W"], ["Split view", isMac ? "⌘D" : "Ctrl+Shift+D"], ["Switch tab", isMac ? "⌘1…9" : "Ctrl+1…9"],
            ["History", MOD + "J"], ["Snippets", MOD + "S"], ["AI command", MOD + "K"], ["AI assistant", MOD + "L"], ["Copy / Paste", `${MOD}C / ${MOD}V`]]
             .map(([k, x]) => h("div", { class: "kv-row" }, h("span", { class: "k" }, k), h("span", { class: "v" }, h("kbd", {}, x)))))),
       h("div", { class: "card" },
@@ -2001,6 +2073,8 @@ document.addEventListener("keydown", (e) => {
     if (state.selected) { e.preventDefault(); openTerminal(state.selected); }
   } else if (k === "w" && (isMac || e.shiftKey) && state.section === "terminal" && term.active) {
     e.preventDefault(); closeTab(term.active);
+  } else if (k === "d" && (isMac ? !e.shiftKey : e.shiftKey) && state.section === "terminal") {
+    e.preventDefault(); toggleSplit().then(() => sections.terminal.show());
   } else if (k === "l" && (isMac || e.shiftKey) && state.section === "terminal") {
     e.preventDefault(); toggleAi();
   } else if (k === "f" && !e.shiftKey && WITH_LIST.has(state.section)) {

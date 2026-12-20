@@ -23,6 +23,7 @@ fn main() {
             term::term_write,
             term::term_insert,
             term::term_resize,
+            term::term_zmodem,
             term::term_close,
             term::term_record,
             term::agent_open_failed,

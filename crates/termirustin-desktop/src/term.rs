@@ -17,6 +17,7 @@ use termirustin_core::agent_link::{self, Pending, Request};
 use termirustin_core::recording::{self, Recorder};
 use termirustin_core::snippets::{History, LineCapture};
 use termirustin_core::ssh::{ConnectOptions, Prompter};
+use termirustin_core::zmodem::{self, Direction};
 use termirustin_core::{Connection, SshSession, Store, crypto, paths};
 
 pub type R<T> = Result<T, String>;
@@ -32,13 +33,27 @@ pub enum TermCmd {
     StartRec(Recorder),
     StopRec(oneshot::Sender<Option<PathBuf>>),
     Agent(Vec<u8>, Pending),
+    /// Files picked for a server-side `rz` (None: cancelled).
+    ZmodemSend(Option<Vec<PathBuf>>),
+    ZmodemCancel,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum TermEvent {
-    Data { data: String },
-    Exit { code: Option<u32> },
+    Data {
+        data: String,
+    },
+    Exit {
+        code: Option<u32>,
+    },
+    /// rz/sz: `stage` is "pick" (choose files to send), "start",
+    /// "progress" or "done" (`ok` says whether it worked).
+    Transfer {
+        stage: &'static str,
+        text: String,
+        ok: bool,
+    },
 }
 
 pub struct Term {
@@ -250,12 +265,78 @@ async fn pump(
     let mut recorder: Option<Recorder> = None;
     let mut pending: Vec<Pending> = Vec::new();
     let mut exit = None;
+    // rz/sz: bytes the local tool sends to the server, and its progress.
+    let (zout_tx, mut zout_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (zev_tx, mut zev_rx) = mpsc::unbounded_channel::<zmodem::Event>();
+    let mut transfer: Option<zmodem::Transfer> = None;
+    // Server output held while the user picks files for the server's `rz`.
+    let mut held: Option<Vec<u8>> = None;
+    let download_dir = paths::download_dir().unwrap_or_else(|| PathBuf::from("."));
+    let start = |direction: Direction, files: &[PathBuf]| {
+        let zout = zout_tx.clone();
+        let zev = zev_tx.clone();
+        zmodem::start(
+            direction,
+            files,
+            &download_dir,
+            move |d| {
+                let _ = zout.send(d);
+            },
+            move |ev| {
+                let _ = zev.send(ev);
+            },
+        )
+    };
+    let notice = |stage: &'static str, text: String, ok: bool| {
+        let _ = out.send(TermEvent::Transfer { stage, text, ok });
+    };
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(TermCmd::Data(d)) => {
+                    if transfer.is_some() {
+                        // Keys go nowhere during a transfer; Ctrl+C cancels it.
+                        if d.contains(&0x03) {
+                            if let Some(t) = transfer.as_mut() {
+                                t.cancel();
+                            }
+                            let _ = channel.data(zmodem::CANCEL).await;
+                        }
+                        continue;
+                    }
+                    if held.is_some() {
+                        continue;
+                    }
                     if channel.data(&d[..]).await.is_err() {
                         break;
+                    }
+                }
+                Some(TermCmd::ZmodemSend(files)) => {
+                    let Some(rest) = held.take() else { continue };
+                    match files {
+                        Some(files) if !files.is_empty() => match start(Direction::Send, &files) {
+                            Ok(t) => {
+                                t.feed(&rest);
+                                transfer = Some(t);
+                                notice("start", format!("Sending {} file(s)…", files.len()), true);
+                            }
+                            Err(e) => {
+                                let _ = channel.data(zmodem::CANCEL).await;
+                                notice("done", err(e), false);
+                            }
+                        },
+                        _ => {
+                            let _ = channel.data(zmodem::CANCEL).await;
+                            notice("done", "Upload cancelled.".into(), false);
+                        }
+                    }
+                }
+                Some(TermCmd::ZmodemCancel) => {
+                    if let Some(t) = transfer.as_mut() {
+                        t.cancel();
+                    }
+                    if held.take().is_some() || transfer.is_some() {
+                        let _ = channel.data(zmodem::CANCEL).await;
                     }
                 }
                 Some(TermCmd::Resize(c, r)) => {
@@ -279,14 +360,79 @@ async fn pump(
                     break;
                 }
             },
+            Some(bytes) = zout_rx.recv() => {
+                if channel.data(&bytes[..]).await.is_err() {
+                    break;
+                }
+            }
+            Some(ev) = zev_rx.recv() => match ev {
+                zmodem::Event::Progress(line) => {
+                    if transfer.is_some() {
+                        notice("progress", line, true);
+                    }
+                }
+                zmodem::Event::Done(result) => {
+                    let direction = transfer.take().map(|t| t.direction);
+                    match (result, direction) {
+                        (Ok(()), Some(Direction::Receive)) => notice(
+                            "done",
+                            format!("Download finished, saved in {}", download_dir.display()),
+                            true,
+                        ),
+                        (Ok(()), _) => notice("done", "Upload finished.".into(), true),
+                        (Err(e), _) => notice("done", format!("Transfer failed: {e}"), false),
+                    }
+                }
+            },
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    if let Some(rec) = recorder.as_mut() && rec.output(&data).is_err() {
-                        recorder = None;
+                    let data: &[u8] = match &transfer {
+                        Some(t) if !t.finished() => {
+                            t.feed(&data);
+                            continue;
+                        }
+                        // The transfer is over: this is the shell again.
+                        Some(_) => zmodem::after_transfer(&data),
+                        None => &data,
+                    };
+                    if let Some(h) = held.as_mut() {
+                        h.extend_from_slice(data);
+                        continue;
                     }
-                    agent_link::on_output(&mut pending, &data);
-                    if out.send(TermEvent::Data { data: b64.encode(&data[..]) }).is_err() {
-                        break;
+                    let (shown, found) = match zmodem::detect(data) {
+                        Some((dir, at)) => (&data[..at], Some((dir, data[at..].to_vec()))),
+                        None => (data, None),
+                    };
+                    if !shown.is_empty() {
+                        if let Some(rec) = recorder.as_mut() && rec.output(shown).is_err() {
+                            recorder = None;
+                        }
+                        agent_link::on_output(&mut pending, shown);
+                        if out.send(TermEvent::Data { data: b64.encode(shown) }).is_err() {
+                            break;
+                        }
+                    }
+                    match found {
+                        Some((Direction::Receive, rest)) => match start(Direction::Receive, &[]) {
+                            Ok(t) => {
+                                t.feed(&rest);
+                                transfer = Some(t);
+                                notice(
+                                    "start",
+                                    format!("Receiving into {} — Ctrl+C cancels", download_dir.display()),
+                                    true,
+                                );
+                            }
+                            Err(e) => {
+                                let _ = channel.data(zmodem::CANCEL).await;
+                                notice("done", err(e), false);
+                            }
+                        },
+                        Some((Direction::Send, rest)) => {
+                            held = Some(rest);
+                            notice("pick", "The server is waiting for files (rz).".into(), true);
+                        }
+                        None => {}
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
@@ -333,6 +479,25 @@ pub fn term_write(state: State<'_, AppState>, id: u64, data: String) -> R<()> {
 pub fn term_insert(state: State<'_, AppState>, id: u64, text: String) -> R<()> {
     with_term(&state, id, |t| {
         let _ = t.tx.send(TermCmd::Data(text.into_bytes()));
+    })
+}
+
+/// Answer a server-side `rz`: the files to send, or None to cancel. With
+/// `cancel`, stop a running rz/sz instead.
+#[tauri::command]
+pub fn term_zmodem(
+    state: State<'_, AppState>,
+    id: u64,
+    files: Option<Vec<String>>,
+    cancel: bool,
+) -> R<()> {
+    with_term(&state, id, |t| {
+        let cmd = if cancel {
+            TermCmd::ZmodemCancel
+        } else {
+            TermCmd::ZmodemSend(files.map(|f| f.into_iter().map(PathBuf::from).collect()))
+        };
+        let _ = t.tx.send(cmd);
     })
 }
 
