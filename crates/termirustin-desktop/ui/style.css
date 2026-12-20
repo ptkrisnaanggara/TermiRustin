@@ -499,3 +499,31 @@ pre.fingerprint { background: var(--well); padding: 12px; border-radius: var(--r
   .brand { justify-content: center; padding-left: 0; padding-right: 0; }
   .rings { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---------- about ---------- */
+.row-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.about-hero { display: flex; gap: 22px; align-items: flex-start; }
+.logo-img { width: 22px; height: 22px; border-radius: 6px; display: block; }
+.logo-img.big { width: 96px; height: 96px; border-radius: 22px; flex: none; box-shadow: var(--shadow); }
+.about-id { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.about-name { font-size: 22px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+.about-by a, .md a { color: var(--primary); text-decoration: none; }
+.about-by a:hover, .md a:hover { text-decoration: underline; }
+.about-points { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 24px; }
+.about-point { display: flex; gap: 10px; align-items: flex-start; }
+.about-point > svg.i { color: var(--primary); flex: none; margin-top: 2px; }
+.about-point .t { font-weight: 600; margin-bottom: 2px; }
+.card p { margin: 0 0 8px; line-height: 1.5; }
+.license-text { white-space: pre-wrap; font: 12px/1.5 var(--mono); margin: 0; }
+.md { line-height: 1.55; }
+.md h2 { font-size: 18px; margin: 4px 0 10px; }
+.md h3 { font-size: 14px; margin: 16px 0 6px; text-transform: none; letter-spacing: 0; color: var(--text); }
+.md h4 { font-size: 13px; margin: 12px 0 4px; }
+.md p { margin: 0 0 10px; }
+.md ul { margin: 0 0 10px; padding-left: 20px; }
+.md code { font: 12px var(--mono); background: var(--well); padding: 1px 4px; border-radius: 4px; }
+.md-table { overflow: auto; margin: 0 0 12px; }
+.md table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.md th, .md td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+.md th { color: var(--text-2); font-weight: 600; }
+@media (max-width: 900px) { .about-points { grid-template-columns: 1fr; } }

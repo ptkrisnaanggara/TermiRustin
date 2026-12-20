@@ -26,6 +26,10 @@
     "active": true,
     "targets": "all",
     "category": "DeveloperTool",
+    "publisher": "Krisna Anggara",
+    "copyright": "Copyright © 2026 Krisna Anggara (ptkrisnaanggara). MIT OR Apache-2.0.",
+    "license": "MIT OR Apache-2.0",
+    "homepage": "https://github.com/ptkrisnaanggara/TermiRustin",
     "shortDescription": "SSH workspace: terminal, files, monitoring, Docker, AI and an agent bridge",
     "icon": [
       "icons/32x32.png",

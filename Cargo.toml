@@ -9,5 +9,6 @@ default-members = ["crates/termirustin-core", "crates/termirustin"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+authors = ["Krisna Anggara (ptkrisnaanggara)"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ptkrisnaanggara/TermiRustin"

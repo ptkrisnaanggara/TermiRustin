@@ -5,6 +5,7 @@
 // No console window next to the app on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod term;
 mod tools;
 
@@ -12,12 +13,15 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(term::AppState::default())
         .setup(|app| {
             term::start_agent_link(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            about::about,
+            about::open_link,
             term::answer_prompt,
             term::open_terminal,
             term::term_write,

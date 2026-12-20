@@ -99,7 +99,7 @@ jobs:
           for t in ${{ join(matrix.cli, ' ') }}; do
             name="termirustin-${TAG}-${t}"
             mkdir -p "pkg/$name"
-            cp README.md "pkg/$name/"
+            cp README.md LICENSE-MIT LICENSE-APACHE TERMS.md PRIVACY.md THIRD_PARTY_LICENSES.md "pkg/$name/"
             if [ "${{ runner.os }}" = Windows ]; then
               cp "target/$t/release/termirustin.exe" "pkg/$name/"
               (cd pkg && 7z a -tzip "../dist/$name.zip" "$name" >/dev/null)

@@ -1,4 +1,9 @@
+<p align="center"><img src="docs/logo.png" width="112" alt="Logo TermiRustin"></p>
+
 # TermiRustin
+
+Dibuat oleh **Krisna Anggara** ([@ptkrisnaanggara](https://github.com/ptkrisnaanggara)) · Lisensi MIT atau Apache-2.0
+
 
 SSH workspace ditulis dengan Rust, berjalan di Linux, macOS, dan Windows, sebagai aplikasi
 desktop (Tauri) maupun di terminal (CLI + TUI).
@@ -37,6 +42,7 @@ dan open source.
 | Rekaman sesi | `connect --record`, `rec list/play/search/export` | Format asciicast v2 (bisa diputar `asciinema`). Setelah `rec vault init`, rekaman dienkripsi (`.tcast`) |
 | Sinkronisasi terenkripsi | `sync export FOLDER`, `sync import FOLDER [--dry-run]` | Koneksi, snippet, dan private key dalam satu file terenkripsi di folder bersama (Dropbox, iCloud Drive, Syncthing, …) |
 | AI (BYOK) | `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
+| Tentang | `about [terms\|privacy\|mit\|apache\|third-party]` | Versi, author, lisensi, ringkasan syarat penggunaan dan privasi, atau teks lengkapnya |
 | Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain. Saat workspace terbuka, perintah agen berjalan di tab yang terlihat dan berlabel nama agen |
 
 ## Instalasi
@@ -93,9 +99,11 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
 | **Files**: komputer ini ↔ server | **Logs**: putar ulang rekaman terenkripsi |
 | ![Audit keamanan log SSH](docs/screenshots/security-audit.png) | ![Daftar SSH key](docs/screenshots/keys.png) |
 | **Security**: deteksi brute force dari log SSH | **Keys**: jenis, fingerprint, pasang ke server |
+| ![Split view: dua terminal berdampingan](docs/screenshots/split-view.png) | ![Halaman About: author, lisensi, syarat penggunaan, privasi](docs/screenshots/about.png) |
+| **Split view**: dua terminal berdampingan | **About**: author, lisensi, syarat penggunaan, privasi |
 
 - **Navigasi**: Connections, Terminal, Files, Containers; di bagian *More*: Logs, Network Monitor,
-  Security, Keys, Snippets, AI Agents, Sync, Settings.
+  Security, Keys, Snippets, AI Agents, Sync, Settings, About.
 - **Daftar koneksi**: kartu per server dengan badge OS, status *Live*, CPU/memori ringkas, Favorites di atas,
   pencarian (`Ctrl/⌘F`). Tambah koneksi lewat form, atau impor `~/.ssh/config`.
 - **Halaman koneksi**: kartu utama (nama · OS, favorit, Connected/Disconnect), tombol besar Terminal / Files /
@@ -126,6 +134,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   (misalnya Claude Code lewat `termirustin agent serve`) berjalan di tab berlabel nama agen.
 - **Sync**: ekspor/impor bundel terenkripsi ke folder yang disinkronkan antar perangkat.
 - **Settings**: tema, ukuran font terminal, daftar pintasan, status AI, versi.
+- **About**: versi, author, tautan ke kode sumber, laporan bug, dan rilis; teks lengkap lisensi MIT dan
+  Apache 2.0, syarat penggunaan, pemberitahuan privasi, serta daftar komponen open source yang dipakai.
 
 ## Workspace (terminal)
 
@@ -249,6 +259,17 @@ crates/
 `cargo build` dan `cargo test` di root hanya membangun core dan CLI, supaya tidak butuh WebKitGTK.
 Aplikasi desktop dibangun dengan `cargo build -p termirustin-desktop`.
 
-## Lisensi
+## Lisensi, syarat penggunaan, dan privasi
 
-MIT OR Apache-2.0
+TermiRustin © 2026 Krisna Anggara ([@ptkrisnaanggara](https://github.com/ptkrisnaanggara)),
+dirilis dengan lisensi [MIT](LICENSE-MIT) atau [Apache 2.0](LICENSE-APACHE), silakan pilih salah satu.
+
+- [Syarat penggunaan](TERMS.md): disediakan apa adanya tanpa garansi; pakai hanya untuk server, akun,
+  dan key yang memang Anda miliki atau diizinkan; fitur AI memakai akses Claude API Anda sendiri.
+- [Privasi](PRIVACY.md): tanpa akun dan tanpa telemetri. Data tersimpan di komputer Anda; password dan
+  kode 2FA tidak pernah disimpan.
+- [Komponen pihak ketiga](THIRD_PARTY_LICENSES.md): daftar library open source beserta lisensinya
+  (dibuat ulang dengan `python3 scripts/third_party.py` setiap kali dependensi berubah).
+
+"Claude" adalah merek dagang Anthropic, PBC. TermiRustin adalah proyek independen dan tidak berafiliasi
+dengan, disponsori, atau didukung oleh Anthropic maupun vendor SSH client lain.

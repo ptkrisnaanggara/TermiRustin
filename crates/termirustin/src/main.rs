@@ -40,6 +40,41 @@ struct Cli {
     command: Option<Cmd>,
 }
 
+fn about_text() -> String {
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    format!(
+        "TermiRustin {version} ({os} {arch})
+Open-source SSH workspace: terminal, files, monitoring, Docker, security audit,
+an AI assistant and an agent bridge.
+
+Author     Krisna Anggara (@ptkrisnaanggara) - https://github.com/ptkrisnaanggara
+Source     {repo}
+Issues     {repo}/issues
+License    MIT OR Apache-2.0 - Copyright (c) 2026 Krisna Anggara
+
+Terms of use (summary)
+  * Provided as is, without warranty. You are responsible for what you run,
+    change or delete on your servers.
+  * Use it only with servers, accounts and keys you own or may access.
+  * AI features are optional and use your own Claude API access; requests go
+    to Anthropic under its terms. Suggested commands never run unconfirmed.
+  * The Agent Bridge is off until you approve an agent; its commands are logged.
+
+Privacy (summary)
+  * No account, no telemetry. Data is stored locally; passwords and 2FA codes
+    are never stored.
+
+\"Claude\" is a trademark of Anthropic, PBC. TermiRustin is independent and not
+affiliated with or endorsed by Anthropic or any other SSH-client vendor.
+
+Full texts: termirustin about terms|privacy|mit|apache|third-party
+",
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+    )
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Open the connection manager (the default when no command is given).
@@ -76,6 +111,12 @@ enum Cmd {
     Remove { name: String },
     /// Toggle a connection's favorite mark.
     Fav { name: String },
+    /// Version, author, license, terms of use and privacy.
+    About {
+        /// Print a full document: terms, privacy, mit, apache or third-party.
+        #[arg(value_parser = ["terms", "privacy", "mit", "apache", "third-party"])]
+        doc: Option<String>,
+    },
     /// Import hosts from ~/.ssh/config (or another file).
     Import {
         #[arg(long)]
@@ -553,6 +594,18 @@ async fn run(cli: Cli) -> Result<()> {
             let msg = format!("{name}: favorite {}", if c.favorite { "on" } else { "off" });
             store.save()?;
             println!("{msg}");
+            Ok(())
+        }
+
+        Cmd::About { doc } => {
+            match doc.as_deref() {
+                Some("terms") => print!("{}", include_str!("../../../TERMS.md")),
+                Some("privacy") => print!("{}", include_str!("../../../PRIVACY.md")),
+                Some("mit") => print!("{}", include_str!("../../../LICENSE-MIT")),
+                Some("apache") => print!("{}", include_str!("../../../LICENSE-APACHE")),
+                Some(_) => print!("{}", include_str!("../../../THIRD_PARTY_LICENSES.md")),
+                None => print!("{}", about_text()),
+            }
             Ok(())
         }
 

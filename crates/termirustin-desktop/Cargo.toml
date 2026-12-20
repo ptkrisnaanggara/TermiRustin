@@ -3,6 +3,7 @@ name = "termirustin-desktop"
 description = "TermiRustin desktop app (Tauri)"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version = "1.94"
@@ -17,6 +18,7 @@ serde_json = "1.0.157"
 tauri = { version = "2", features = [] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
 termirustin-core = { path = "../termirustin-core" }
 tokio = { version = "1.54.2", features = ["full"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }

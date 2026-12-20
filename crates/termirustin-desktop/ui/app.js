@@ -167,6 +167,7 @@ const ICONS = {
   check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>',
+  info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".6" fill="currentColor"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/>',
 };
 function icon(name, cls = "") {
@@ -490,6 +491,7 @@ const NAV = {
     ["agents", "AI Agents", "bot"],
     ["sync", "Sync", "cloud"],
     ["settings", "Settings", "gear"],
+    ["about", "About", "info"],
   ],
 };
 // Sections that work on the selected connection show the connection list.
@@ -2046,10 +2048,153 @@ sections.settings = {
         h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "AI")),
         h("div", { class: "muted" }, "TermiRustin uses your own Claude API access: run `ant auth login`, or set ANTHROPIC_API_KEY before starting the app. TERMIRUSTIN_AI_MODEL picks another model.")),
       h("div", { class: "card" },
-        h("div", { class: "card-head" }, icon("server"), h("h2", {}, "About")),
+        h("div", { class: "card-head" }, icon("info"), h("h2", {}, "About"), h("span", { class: "spacer" }),
+          h("button", { onclick: () => go("about") }, "About TermiRustin")),
         h("div", { class: "kv-row" }, h("span", { class: "k" }, "Version"), version),
         h("div", { class: "kv-row" }, h("span", { class: "k" }, "Command-line tool"), h("span", { class: "v mono" }, "termirustin")),
         h("div", { class: "hint", style: "margin-top:8px" }, "The app and the command-line tool share connections, keys, snippets, history, recordings and agent approvals."))));
+  },
+};
+
+// ---------- about ----------
+
+// A small Markdown reader for the built-in documents (headings, lists,
+// tables, paragraphs, **bold**, `code` and links). Text is never parsed as HTML.
+function inlineMd(text) {
+  const out = [];
+  const re = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)|<(https:\/\/[^>\s]+)>/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m[1]) out.push(h("strong", {}, m[1]));
+    else if (m[2]) out.push(h("code", {}, m[2]));
+    else {
+      const label = m[3] || m[5], url = m[4] || m[5];
+      out.push(docLink(label, url));
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+function docLink(label, url) {
+  const local = { "LICENSE-MIT": "mit", "LICENSE-APACHE": "apache", "TERMS.md": "terms", "PRIVACY.md": "privacy", "THIRD_PARTY_LICENSES.md": "third-party" }[url];
+  if (local) return h("a", { href: "#", onclick: (e) => { e.preventDefault(); showDoc(local); } }, label);
+  if (/^https:\/\//.test(url)) return h("a", { href: "#", title: url, onclick: (e) => { e.preventDefault(); openLink(url); } }, label);
+  return label;
+}
+function renderMd(text) {
+  const root = h("div", { class: "md" });
+  const lines = text.replace(/\r/g, "").split("\n");
+  let para = [], list = null, table = null;
+  const flush = () => {
+    if (para.length) { root.append(h("p", {}, inlineMd(para.join(" ")))); para = []; }
+    if (list) { root.append(list); list = null; }
+    if (table) { root.append(h("div", { class: "md-table" }, table)); table = null; }
+  };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    let m;
+    if (!line.trim()) { flush(); continue; }
+    if ((m = /^(#{1,3})\s+(.*)$/.exec(line))) { flush(); root.append(h("h" + (m[1].length + 1), {}, inlineMd(m[2]))); continue; }
+    if (/^\|/.test(line)) {
+      if (/^\|[\s:|-]+\|$/.test(line)) continue;
+      const cells = line.replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      if (!table) { if (para.length || list) flush(); table = h("table", {}, h("tr", {}, cells.map((c) => h("th", {}, inlineMd(c))))); }
+      else table.append(h("tr", {}, cells.map((c) => h("td", {}, inlineMd(c)))));
+      continue;
+    }
+    if ((m = /^\s*[-*]\s+(.*)$/.exec(line))) {
+      if (para.length || table) flush();
+      if (!list) list = h("ul");
+      list.append(h("li", {}, inlineMd(m[1])));
+      continue;
+    }
+    if (list && /^\s{2,}\S/.test(raw)) { list.lastChild.append(" ", ...inlineMd(line.trim())); continue; }
+    if (list || table) flush();
+    para.push(line.trim());
+  }
+  flush();
+  return root;
+}
+async function openLink(url) {
+  try { await call("open_link", { url }); } catch (e) { toast(e.message, "bad"); }
+}
+let aboutInfo = null;
+async function aboutData() {
+  if (!aboutInfo) aboutInfo = await call("about");
+  return aboutInfo;
+}
+async function showDoc(key) {
+  const info = await aboutData();
+  const doc = info.docs.find((d) => d.key === key);
+  if (!doc) return;
+  const plain = key === "mit" || key === "apache";
+  modal({
+    title: doc.title, wide: true,
+    body: plain ? h("pre", { class: "license-text" }, doc.text) : renderMd(doc.text.replace(/^# .*\n+/, "")),
+    buttons: [{ label: "Close", class: "primary" }],
+  });
+}
+
+sections.about = {
+  async show() {
+    const v = view("about");
+    head([icon("info", "lg"), "About"]);
+    let info;
+    try { info = await aboutData(); } catch (e) { fill(v, h("div", { class: "page narrow" }, h("div", { class: "alert bad" }, e.message))); return; }
+    const repo = info.repository;
+    const profile = "https://github.com/" + info.handle;
+    const crates = (/## Rust crates \((\d+)\)/.exec(info.docs.find((d) => d.key === "third-party").text) || [])[1];
+    const versionText = `TermiRustin ${info.version} (${info.os} ${info.arch})`;
+    const bullet = (ic, title, text) => h("div", { class: "about-point" }, icon(ic), h("div", {}, h("div", { class: "t" }, title), h("div", { class: "muted" }, text)));
+    fill(v, h("div", { class: "page narrow about" },
+      h("div", { class: "card about-hero" },
+        h("img", { class: "logo-img big", src: "logo.png", alt: "TermiRustin logo" }),
+        h("div", { class: "about-id" },
+          h("div", { class: "about-name" }, "TermiRustin", h("span", { class: "badge info" }, "v" + info.version)),
+          h("div", { class: "muted" }, "Open-source SSH workspace: terminal, files, monitoring, Docker, security audit, an AI assistant and an agent bridge — as a desktop app and on the command line."),
+          h("div", { class: "about-by" }, "Made by ", h("strong", {}, info.author), " · ",
+            h("a", { href: "#", onclick: (e) => { e.preventDefault(); openLink(profile); } }, "@" + info.handle)),
+          h("div", { class: "row-btns" },
+            h("button", { class: "primary", onclick: () => openLink(repo) }, icon("code"), "Source code"),
+            h("button", { onclick: () => openLink(repo + "/issues") }, icon("edit"), "Report an issue"),
+            h("button", { onclick: () => openLink(repo + "/releases") }, icon("download"), "Releases"),
+            h("button", { onclick: async () => { await clipboard.writeText(versionText); toast("Version info copied.", "ok"); } }, icon("copy"), "Copy version info")))),
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("file"), h("h2", {}, "License")),
+        h("p", {}, "TermiRustin is free and open-source software, licensed under the ", h("strong", {}, "MIT License"), " or the ",
+          h("strong", {}, "Apache License 2.0"), ", at your option. You may use, copy, modify and share it, including commercially, as long as the license and copyright notice are kept."),
+        h("p", { class: "muted" }, `Copyright © 2026 ${info.author} (${info.handle}).`),
+        h("div", { class: "row-btns" },
+          h("button", { onclick: () => showDoc("mit") }, "MIT License"),
+          h("button", { onclick: () => showDoc("apache") }, "Apache License 2.0"),
+          h("button", { onclick: () => showDoc("third-party") }, `Open-source components${crates ? ` (${Number(crates) + 2})` : ""}`))),
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("shield"), h("h2", {}, "Terms of use")),
+        h("div", { class: "about-points" },
+          bullet("check", "Provided as is", "No warranty. You are responsible for the commands you run, the files you change and the servers you manage with it."),
+          bullet("key", "Authorised use only", "Use it only with servers, accounts and keys you own or are allowed to access, and within the law."),
+          bullet("sparkles", "AI is optional and yours", "AI features use your own Claude API access; what you send is handled under Anthropic's terms. Suggested commands never run without your confirmation."),
+          bullet("bot", "You approve every agent", "The Agent Bridge is off until you approve an agent; its commands are logged and shown in a labelled tab.")),
+        h("div", { class: "row-btns" }, h("button", { onclick: () => showDoc("terms") }, "Read the full terms"))),
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("cloud"), h("h2", {}, "Privacy")),
+        h("div", { class: "about-points" },
+          bullet("x", "No account, no telemetry", "Nothing about you or your usage is sent to the author or to anyone else."),
+          bullet("folder", "Your data stays on this computer", "Connections, snippets, history, recordings and logs are stored locally. Passwords and 2FA codes are never stored."),
+          bullet("link", "Only what you use leaves it", "SSH traffic goes to your servers, AI requests to Anthropic, and Sync writes one file encrypted with your passphrase.")),
+        h("div", { class: "row-btns" }, h("button", { onclick: () => showDoc("privacy") }, "Read the privacy notice"))),
+      h("div", { class: "card" },
+        h("div", { class: "card-head" }, icon("server"), h("h2", {}, "Details")),
+        h("div", { class: "grid2" },
+          h("div", { class: "kv-row" }, h("span", { class: "k" }, "Version"), h("span", { class: "v" }, info.version)),
+          h("div", { class: "kv-row" }, h("span", { class: "k" }, "Platform"), h("span", { class: "v" }, `${info.os} · ${info.arch}`)),
+          h("div", { class: "kv-row" }, h("span", { class: "k" }, "Author"), h("span", { class: "v" }, `${info.author} (@${info.handle})`)),
+          h("div", { class: "kv-row" }, h("span", { class: "k" }, "License"), h("span", { class: "v" }, "MIT or Apache-2.0")),
+          h("div", { class: "kv-row" }, h("span", { class: "k" }, "Command-line tool"), h("span", { class: "v mono" }, "termirustin about")),
+          h("div", { class: "kv-row" }, h("span", { class: "k" }, "Built with"), h("span", { class: "v" }, "Rust, Tauri, xterm.js"))),
+        h("div", { class: "hint", style: "margin-top:10px" }, "“Claude” is a trademark of Anthropic, PBC. TermiRustin is an independent project, not affiliated with or endorsed by Anthropic or any other SSH-client vendor."))));
   },
 };
 
