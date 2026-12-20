@@ -67,6 +67,13 @@ function ago(date) {
   if (s < 86400) return `${Math.round(s / 3600)} h ago`;
   return `${Math.round(s / 86400)} d ago`;
 }
+/** Compact file date: "Dec 20, 07:37" this year, "Dec 20, 2025" before; full date in the tooltip. */
+function fileDate(sec) {
+  const d = new Date(sec * 1000);
+  return d.getFullYear() === new Date().getFullYear()
+    ? d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    : d.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+}
 function clock(sec) {
   sec = Math.max(0, Math.floor(sec));
   return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
@@ -1311,7 +1318,7 @@ function buildFiles(name) {
       h("td", { class: "name" + (isDir ? " is-dir" : "") }, icon(isDir ? "folder" : "file"), e.name),
       h("td", { class: "num faint" }, isDir ? "" : bytes(e.size)),
       h("td", { class: "mono faint" }, e.name === ".." ? "" : perms(e.kind, e.mode)),
-      h("td", { class: "faint", style: "white-space:nowrap" }, e.modified ? new Date(e.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "")));
+      h("td", { class: "faint", style: "white-space:nowrap", title: e.modified ? new Date(e.modified * 1000).toLocaleString() : null }, e.modified ? fileDate(e.modified) : "")));
     }
     fill(p.body, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Size"), h("th", {}, "Permissions"), h("th", {}, "Modified"))), tbody));
     const n = rows.length - 1;

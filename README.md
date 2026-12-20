@@ -9,6 +9,8 @@ agar agen AI seperti Claude Code bisa bekerja di server Anda dengan izin yang je
 Terinspirasi dari fitur-fitur SSH client modern seperti Nexus Shell, tapi lintas platform
 dan open source.
 
+![Halaman koneksi: monitor real-time, spesifikasi server, dan daftar koneksi](docs/screenshots/connection-light.png)
+
 ## Fitur
 
 | Area | Perintah | Keterangan |
@@ -82,6 +84,15 @@ termirustin key install web      # pindah dari password ke key
 Aplikasi desktop memakai koneksi, key, snippet, riwayat, rekaman, dan izin agen yang sama
 dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi macOS dengan tiga kolom
 (navigasi, daftar koneksi, detail), tema terang/gelap/ikut sistem.
+
+| | |
+|---|---|
+| ![Terminal bertab dengan panel AI Assistant (tema gelap)](docs/screenshots/terminal-ai.png) | ![Halaman koneksi, tema gelap](docs/screenshots/connection-dark.png) |
+| **Terminal** dengan panel AI Assistant | **Halaman koneksi**, tema gelap |
+| ![File browser dua panel](docs/screenshots/files.png) | ![Pemutar rekaman sesi](docs/screenshots/recording-player.png) |
+| **Files**: komputer ini ↔ server | **Logs**: putar ulang rekaman terenkripsi |
+| ![Audit keamanan log SSH](docs/screenshots/security-audit.png) | ![Daftar SSH key](docs/screenshots/keys.png) |
+| **Security**: deteksi brute force dari log SSH | **Keys**: jenis, fingerprint, pasang ke server |
 
 - **Navigasi**: Connections, Terminal, Files, Containers; di bagian *More*: Logs, Network Monitor,
   Security, Keys, Snippets, AI Agents, Sync, Settings.
