@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="id" data-lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TermiRustin — SSH workspace open source untuk Linux, macOS, dan Windows</title>
+  <meta name="description" content="TermiRustin: terminal SSH, SFTP, monitoring server, Docker, audit keamanan, asisten AI, dan Agent Bridge (MCP). Open source, ditulis dengan Rust, untuk Linux, macOS, dan Windows.">
+  <meta name="author" content="Krisna Anggara (ptkrisnaanggara)">
+  <meta property="og:title" content="TermiRustin — open-source SSH workspace">
+  <meta property="og:description" content="Terminal, files, live server monitoring, Docker, security audit, an AI assistant and an agent bridge. Linux, macOS and Windows.">
+  <meta property="og:image" content="assets/screenshots/connection-dark.png">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#0b0b18">
+  <link rel="icon" href="favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="brand" href="#top"><img src="assets/logo.png" alt="" width="30" height="30"><span>TermiRustin</span></a>
+    <nav class="links">
+      <a href="#features"><span lang="id">Fitur</span><span lang="en">Features</span></a>
+      <a href="#screens"><span lang="id">Tampilan</span><span lang="en">Screenshots</span></a>
+      <a href="#download"><span lang="id">Unduh</span><span lang="en">Download</span></a>
+      <a href="#about"><span lang="id">Tentang</span><span lang="en">About</span></a>
+    </nav>
+    <div class="nav-right">
+      <button class="lang" id="lang" type="button" aria-label="Language">EN</button>
+      <a class="btn small ghost" href="https://github.com/ptkrisnaanggara/TermiRustin">GitHub</a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="wrap hero-in">
+      <img class="hero-logo" src="assets/logo.png" alt="Logo TermiRustin" width="104" height="104">
+      <h1>
+        <span lang="id">Satu workspace untuk semua server Anda</span>
+        <span lang="en">One workspace for all your servers</span>
+      </h1>
+      <p class="lead">
+        <span lang="id">Terminal SSH, file, monitoring live, Docker, audit keamanan, asisten AI, dan Agent Bridge untuk agen AI. Open source, ditulis dengan Rust, sebagai aplikasi desktop dan di terminal.</span>
+        <span lang="en">SSH terminal, files, live monitoring, Docker, security audit, an AI assistant and an agent bridge for AI agents. Open source, written in Rust, as a desktop app and on the command line.</span>
+      </p>
+      <div class="cta">
+        <a class="btn primary" id="hero-download" href="#download">
+          <span lang="id">Unduh</span><span lang="en">Download</span><span class="os-label"></span>
+        </a>
+        <a class="btn ghost" href="https://github.com/ptkrisnaanggara/TermiRustin">
+          <span lang="id">Lihat kode sumber</span><span lang="en">View the source</span>
+        </a>
+      </div>
+      <p class="platforms">Linux · macOS · Windows · <span lang="id">gratis, lisensi MIT / Apache 2.0</span><span lang="en">free, MIT / Apache 2.0</span></p>
+      <div class="shot hero-shot">
+        <img src="assets/screenshots/connection-dark.png" alt="TermiRustin: real-time monitor, server specs and connection list" width="1380" height="880">
+      </div>
+    </div>
+  </section>
+
+  <section id="features" class="section">
+    <div class="wrap">
+      <h2><span lang="id">Semua yang Anda butuhkan untuk mengelola server</span><span lang="en">Everything you need to run servers</span></h2>
+      <div class="grid features">
+        <article class="feat"><div class="ic">⌨</div>
+          <h3><span lang="id">Terminal bertab &amp; split view</span><span lang="en">Tabs &amp; split view</span></h3>
+          <p><span lang="id">Terminal lengkap (vim, htop, warna), dua panel berdampingan, riwayat perintah, snippet dengan placeholder, dan rz/sz.</span><span lang="en">A full terminal (vim, htop, colour), two panes side by side, command history, snippets with placeholders, and rz/sz.</span></p></article>
+        <article class="feat"><div class="ic">📁</div>
+          <h3><span lang="id">File dua panel (SFTP)</span><span lang="en">Two-pane files (SFTP)</span></h3>
+          <p><span lang="id">Salin file atau seluruh folder dua arah dengan progres, drag &amp; drop, dan edit file remote langsung.</span><span lang="en">Copy files or whole folders both ways with progress, drag &amp; drop, and edit remote files in place.</span></p></article>
+        <article class="feat"><div class="ic">📈</div>
+          <h3><span lang="id">Monitoring real-time</span><span lang="en">Real-time monitoring</span></h3>
+          <p><span lang="id">CPU, memori, load, disk, dan jaringan per detik, spesifikasi server, kuota trafik, dan cek jaringan terjadwal.</span><span lang="en">CPU, memory, load, disk and network every second, server specs, traffic quota and scheduled network checks.</span></p></article>
+        <article class="feat"><div class="ic">🐳</div>
+          <h3>Docker &amp; Compose</h3>
+          <p><span lang="id">Daftar container, start/stop/restart, log, dan metrik, plus proyek Compose. Nama divalidasi agar tidak bisa disisipi perintah.</span><span lang="en">Containers, start/stop/restart, logs and metrics, plus Compose projects. Names are validated against command injection.</span></p></article>
+        <article class="feat"><div class="ic">🛡</div>
+          <h3><span lang="id">Audit keamanan SSH</span><span lang="en">SSH security audit</span></h3>
+          <p><span lang="id">Membaca log auth secara read-only, menandai brute force dan login yang berhasil setelah banyak percobaan gagal.</span><span lang="en">Reads auth logs read-only and flags brute force and logins that succeeded after many failures.</span></p></article>
+        <article class="feat"><div class="ic">🔑</div>
+          <h3><span lang="id">SSH key &amp; 2FA</span><span lang="en">SSH keys &amp; 2FA</span></h3>
+          <p><span lang="id">Buat key Ed25519, pindah dari password ke key dalam satu langkah, ssh-agent, jump host, dan keyboard-interactive/2FA.</span><span lang="en">Create Ed25519 keys, move from passwords to keys in one step, ssh-agent, jump hosts and keyboard-interactive/2FA.</span></p></article>
+        <article class="feat"><div class="ic">⏺</div>
+          <h3><span lang="id">Rekaman sesi terenkripsi</span><span lang="en">Encrypted session recordings</span></h3>
+          <p><span lang="id">Rekam tab terminal, putar ulang dengan kecepatan 1–8×, dan cari teks di semua rekaman (asciicast).</span><span lang="en">Record terminal tabs, replay at 1–8× and search text across recordings (asciicast).</span></p></article>
+        <article class="feat"><div class="ic">✨</div>
+          <h3><span lang="id">Asisten AI (API key Anda)</span><span lang="en">AI assistant (your own key)</span></h3>
+          <p><span lang="id">Ubah bahasa biasa jadi perintah shell, jelaskan error di layar. Perintah tidak pernah dijalankan tanpa konfirmasi Anda.</span><span lang="en">Turn plain language into shell commands and explain errors on screen. Commands never run without your confirmation.</span></p></article>
+        <article class="feat"><div class="ic">🤖</div>
+          <h3>Agent Bridge (MCP)</h3>
+          <p><span lang="id">Izinkan agen seperti Claude Code bekerja di server Anda: harus disetujui, tercatat, dan tampil di tab berlabel.</span><span lang="en">Let agents such as Claude Code work on your servers: approved first, logged, and shown in a labelled tab.</span></p></article>
+        <article class="feat"><div class="ic">🔄</div>
+          <h3><span lang="id">Sinkronisasi terenkripsi</span><span lang="en">Encrypted sync</span></h3>
+          <p><span lang="id">Koneksi, snippet, dan key dalam satu file terenkripsi di Dropbox, iCloud Drive, atau Syncthing. Tanpa server pihak ketiga.</span><span lang="en">Connections, snippets and keys in one encrypted file in Dropbox, iCloud Drive or Syncthing. No third-party server.</span></p></article>
+        <article class="feat"><div class="ic">🖥</div>
+          <h3><span lang="id">Desktop dan terminal</span><span lang="en">Desktop and terminal</span></h3>
+          <p><span lang="id">Aplikasi desktop (Tauri) dan CLI/TUI <code>termirustin</code> berbagi data yang sama, jadi bisa dipakai bergantian.</span><span lang="en">The desktop app (Tauri) and the <code>termirustin</code> CLI/TUI share the same data, so you can switch at will.</span></p></article>
+        <article class="feat"><div class="ic">🔒</div>
+          <h3><span lang="id">Privat secara bawaan</span><span lang="en">Private by default</span></h3>
+          <p><span lang="id">Tanpa akun, tanpa telemetri. Data tersimpan di komputer Anda; password dan kode 2FA tidak pernah disimpan.</span><span lang="en">No account, no telemetry. Data stays on your computer; passwords and 2FA codes are never stored.</span></p></article>
+      </div>
+    </div>
+  </section>
+
+  <section id="screens" class="section alt">
+    <div class="wrap">
+      <h2><span lang="id">Tampilan</span><span lang="en">Screenshots</span></h2>
+      <div class="tabs" role="tablist" id="shot-tabs"></div>
+      <figure class="shot gallery-main">
+        <img id="shot-img" src="assets/screenshots/split-view.png" alt="" width="1380" height="880">
+        <figcaption id="shot-cap"></figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="download" class="section">
+    <div class="wrap">
+      <h2><span lang="id">Unduh</span><span lang="en">Download</span></h2>
+      <p class="sub" id="release-line">
+        <span lang="id">Memuat rilis terbaru…</span><span lang="en">Loading the latest release…</span>
+      </p>
+      <div class="grid dl">
+        <article class="card" data-os="mac">
+          <h3>macOS</h3>
+          <p class="muted"><span lang="id">Universal: Apple Silicon dan Intel</span><span lang="en">Universal: Apple Silicon and Intel</span></p>
+          <div class="assets" data-kind="mac"></div>
+        </article>
+        <article class="card" data-os="windows">
+          <h3>Windows</h3>
+          <p class="muted">Windows 10 / 11 (x64)</p>
+          <div class="assets" data-kind="windows"></div>
+        </article>
+        <article class="card" data-os="linux">
+          <h3>Linux</h3>
+          <p class="muted">AppImage, .deb, .rpm (x64)</p>
+          <div class="assets" data-kind="linux"></div>
+        </article>
+      </div>
+      <div class="card cli">
+        <h3><span lang="id">Command line (CLI + TUI)</span><span lang="en">Command line (CLI + TUI)</span></h3>
+        <div class="assets inline" data-kind="cli"></div>
+        <p class="muted"><span lang="id">Atau bangun dari kode sumber dengan Rust stable terbaru (di Linux, aplikasi desktop butuh WebKitGTK; lihat README):</span><span lang="en">Or build from source with the latest stable Rust (on Linux the desktop app needs WebKitGTK; see the README):</span></p>
+        <pre><code>git clone https://github.com/ptkrisnaanggara/TermiRustin
+cd TermiRustin
+cargo build --release                          # CLI: target/release/termirustin
+cargo build -p termirustin-desktop --release   # <span lang="id">aplikasi desktop</span><span lang="en">desktop app</span></code></pre>
+      </div>
+      <p class="note">
+        <span lang="id">Build belum ditandatangani. macOS: klik kanan aplikasi → Open saat pertama kali. Windows: SmartScreen → More info → Run anyway. Periksa <code>SHA256SUMS.txt</code> di halaman rilis.</span>
+        <span lang="en">Builds are not signed yet. macOS: right-click the app → Open the first time. Windows: SmartScreen → More info → Run anyway. Check <code>SHA256SUMS.txt</code> on the release page.</span>
+      </p>
+    </div>
+  </section>
+
+  <section id="about" class="section alt">
+    <div class="wrap about">
+      <img src="assets/logo.png" alt="" width="88" height="88">
+      <div>
+        <h2><span lang="id">Tentang TermiRustin</span><span lang="en">About TermiRustin</span></h2>
+        <p>
+          <span lang="id">TermiRustin dibuat oleh <strong>Krisna Anggara</strong> (<a href="https://github.com/ptkrisnaanggara">@ptkrisnaanggara</a>) sebagai SSH workspace yang lintas platform dan open source. Kontribusi, laporan bug, dan ide fitur dipersilakan di GitHub.</span>
+          <span lang="en">TermiRustin is made by <strong>Krisna Anggara</strong> (<a href="https://github.com/ptkrisnaanggara">@ptkrisnaanggara</a>) as a cross-platform, open-source SSH workspace. Contributions, bug reports and feature ideas are welcome on GitHub.</span>
+        </p>
+        <ul class="legal">
+          <li><strong><span lang="id">Lisensi</span><span lang="en">License</span>:</strong> <a href="https://github.com/ptkrisnaanggara/TermiRustin/blob/main/LICENSE-MIT">MIT</a> <span lang="id">atau</span><span lang="en">or</span> <a href="https://github.com/ptkrisnaanggara/TermiRustin/blob/main/LICENSE-APACHE">Apache 2.0</a></li>
+          <li><a href="https://github.com/ptkrisnaanggara/TermiRustin/blob/main/TERMS.md"><span lang="id">Syarat penggunaan</span><span lang="en">Terms of use</span></a> — <span lang="id">apa adanya tanpa garansi; hanya untuk server yang Anda miliki atau diizinkan.</span><span lang="en">as is, without warranty; only for servers you own or may access.</span></li>
+          <li><a href="https://github.com/ptkrisnaanggara/TermiRustin/blob/main/PRIVACY.md"><span lang="id">Privasi</span><span lang="en">Privacy</span></a> — <span lang="id">tanpa akun dan tanpa telemetri.</span><span lang="en">no account and no telemetry.</span></li>
+          <li><a href="https://github.com/ptkrisnaanggara/TermiRustin/blob/main/THIRD_PARTY_LICENSES.md"><span lang="id">Komponen pihak ketiga</span><span lang="en">Third-party components</span></a></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="wrap foot-in">
+    <span>© 2026 Krisna Anggara · <span lang="id">Lisensi MIT atau Apache 2.0</span><span lang="en">MIT or Apache 2.0 license</span></span>
+    <span class="muted"><span lang="id">“Claude” adalah merek dagang Anthropic, PBC. TermiRustin adalah proyek independen dan tidak berafiliasi dengan Anthropic.</span><span lang="en">“Claude” is a trademark of Anthropic, PBC. TermiRustin is an independent project, not affiliated with Anthropic.</span></span>
+  </div>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
