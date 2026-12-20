@@ -53,7 +53,8 @@ h2 { font-size: clamp(26px, 3.4vw, 38px); letter-spacing: -.01em; margin: 0 0 34
 .grid { display: grid; gap: 18px; }
 .features { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
 .feat { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; }
-.feat .ic { width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center; font-size: 21px; background: linear-gradient(135deg, rgba(255,176,58,.18), rgba(200,64,42,.18)); margin-bottom: 14px; }
+.feat .ic { width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center; color: var(--orange-2); background: linear-gradient(135deg, rgba(255,176,58,.18), rgba(200,64,42,.18)); margin-bottom: 14px; }
+.feat .ic svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .feat h3 { margin: 0 0 6px; font-size: 17px; }
 .feat p { margin: 0; color: var(--text-2); font-size: 15px; }
 
