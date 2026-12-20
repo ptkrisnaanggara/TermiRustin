@@ -262,10 +262,10 @@ Aplikasi desktop dibangun dengan `cargo build -p termirustin-desktop`.
 
 ## Website
 
-Situs proyek (<https://ptkrisnaanggara.github.io/TermiRustin/>) ada di folder `site/` dan diterbitkan ke
-GitHub Pages oleh `.github/workflows/pages.yml` setiap kali `site/`, logo, atau screenshot di `main` berubah.
-Tombol unduhnya otomatis mengambil file dari rilis terbaru. Pratinjau lokal:
-`mkdir -p /tmp/s/assets && cp -r site/. /tmp/s && cp -r docs/logo.png docs/screenshots /tmp/s/assets && python3 -m http.server -d /tmp/s`.
+Situs proyek (<https://ptkrisnaanggara.github.io/TermiRustin/>) ada di folder `docs/` (`index.html`,
+`style.css`, `app.js`, bersama logo dan screenshot) dan diterbitkan GitHub Pages dari branch `main`,
+folder `/docs`. Tombol unduhnya otomatis mengambil file dari rilis terbaru.
+Pratinjau lokal: `python3 -m http.server -d docs`.
 
 ## Lisensi, syarat penggunaan, dan privasi
 

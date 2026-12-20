@@ -54,12 +54,12 @@
       return b;
     }));
     const s = SHOTS[current];
-    img.src = `assets/screenshots/${s[0]}.png`;
+    img.src = `screenshots/${s[0]}.png`;
     img.alt = t(s[3], s[4]);
     cap.textContent = t(s[3], s[4]);
   }
   // Preload the other screenshots once the page has settled.
-  window.addEventListener("load", () => setTimeout(() => SHOTS.forEach((s) => { new Image().src = `assets/screenshots/${s[0]}.png`; }), 800));
+  window.addEventListener("load", () => setTimeout(() => SHOTS.forEach((s) => { new Image().src = `screenshots/${s[0]}.png`; }), 800));
 
   // ---------- downloads ----------
   let release; // undefined: loading, null: none or failed
