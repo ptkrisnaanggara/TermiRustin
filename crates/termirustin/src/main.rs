@@ -292,6 +292,19 @@ enum KeyCmd {
 
 #[derive(Subcommand)]
 enum AiCmd {
+    /// AI providers and whether you are signed in.
+    Providers,
+    /// Sign in to a provider with its own tool (claude-code, codex, claude-api).
+    Login {
+        provider: String,
+        /// Sign in with a code shown here, for a machine without a browser.
+        #[arg(long)]
+        device: bool,
+    },
+    /// Sign out of a provider.
+    Logout { provider: String },
+    /// Choose the provider the assistant uses (`auto`: the first signed in).
+    Use { provider: String },
     /// Turn plain language into a shell command (asks before running it).
     Suggest {
         request: Vec<String>,
@@ -1109,8 +1122,77 @@ async fn key_cmd(store: &mut Store, action: KeyCmd) -> Result<()> {
 }
 
 async fn ai_cmd(store: &Store, action: AiCmd) -> Result<()> {
-    let assistant = ai::Assistant::from_env()?;
+    use termirustin_core::providers;
     match action {
+        AiCmd::Providers => {
+            let chosen = providers::load_settings().provider;
+            let active = providers::resolve().ok().map(|p| p.id);
+            println!(
+                "assistant provider: {chosen}{}",
+                match (chosen.as_str(), active) {
+                    ("auto", Some(id)) => format!(" (now {id})"),
+                    _ => String::new(),
+                }
+            );
+            for st in tokio::task::spawn_blocking(providers::status_all).await? {
+                let state = if !st.installed && !st.signed_in {
+                    format!("not installed — {}", st.install)
+                } else if st.signed_in {
+                    format!(
+                        "signed in{}",
+                        st.account.map(|a| format!(" ({a})")).unwrap_or_default()
+                    )
+                } else {
+                    format!("not signed in — termirustin ai login {}", st.id)
+                };
+                let mark = if active == Some(st.id) { "*" } else { " " };
+                println!("{mark} {:<12} {:<12} {state}", st.id, st.name);
+            }
+            return Ok(());
+        }
+        AiCmd::Login { provider, device } => {
+            let p = providers::find(&provider)?;
+            println!("Signing in to {} with `{}`…", p.name, p.bin);
+            let status = providers::login_interactive(&provider, device)?;
+            if !status.success() {
+                bail!("{} sign-in did not finish ({status})", p.name);
+            }
+            let st = tokio::task::spawn_blocking(move || providers::status(p)).await?;
+            if st.signed_in {
+                println!(
+                    "Signed in to {}{}",
+                    p.name,
+                    st.account.map(|a| format!(" ({a})")).unwrap_or_default()
+                );
+            } else {
+                println!("{} does not report a sign-in yet.", p.name);
+            }
+            return Ok(());
+        }
+        AiCmd::Logout { provider } => {
+            let text = providers::logout(&provider)?;
+            println!(
+                "{}",
+                if text.is_empty() {
+                    "Signed out."
+                } else {
+                    &text
+                }
+            );
+            return Ok(());
+        }
+        AiCmd::Use { provider } => {
+            providers::set_provider(&provider)?;
+            println!("The assistant now uses {provider}.");
+            return Ok(());
+        }
+        _ => {}
+    }
+    let assistant = tokio::task::spawn_blocking(ai::Assistant::configured).await??;
+    match action {
+        AiCmd::Providers | AiCmd::Login { .. } | AiCmd::Logout { .. } | AiCmd::Use { .. } => {
+            unreachable!()
+        }
         AiCmd::Suggest { request, on } => {
             let request = request.join(" ");
             if request.trim().is_empty() {

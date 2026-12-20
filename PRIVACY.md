@@ -20,8 +20,9 @@ on macOS, `%APPDATA%\termirustin\termirustin` on Windows; or `$TERMIRUSTIN_HOME`
 
 **Passwords and 2FA codes are never stored.** SSH private keys stay in `~/.ssh` (or wherever
 you keep them), and host keys you accept are added to `~/.ssh/known_hosts`, as with OpenSSH.
-Your Claude API key is not stored by TermiRustin; it is read from
-`ant auth login` or `ANTHROPIC_API_KEY`.
+TermiRustin stores no AI credentials. Signing in to an AI provider runs that provider's own
+tool (`claude auth login`, `codex login` or `ant auth login`), which keeps its credentials where
+it always does; TermiRustin only records which provider you chose (`ai.toml`).
 
 ## What leaves your computer
 
@@ -30,7 +31,7 @@ Only when you use the feature:
 | Feature | Goes to | What |
 |---|---|---|
 | SSH, terminal, files, monitor, Docker, audit | the servers you connect to | your commands, files and the read-only commands used for monitoring |
-| AI assistant | Anthropic's Claude API, with your own access | your request and, for explanations, the visible terminal content |
+| AI assistant | the provider you signed in to (Anthropic through Claude Code or the Claude API, or OpenAI through Codex), under that provider's terms | your request and, for explanations, the visible terminal content |
 | Network check | from your servers to the target you choose (default `1.1.1.1`) | ping and small test transfers |
 | Sync | the folder you pick (e.g. Dropbox, iCloud Drive, Syncthing) | one file **encrypted with your passphrase** |
 | Links in the About page | your web browser | — |

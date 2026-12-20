@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about;
+mod providers;
 mod term;
 mod tools;
 
@@ -77,6 +78,12 @@ fn main() {
             tools::sync_import,
             tools::agents_overview,
             tools::agent_set,
+            providers::providers_overview,
+            providers::provider_use,
+            providers::provider_logout,
+            providers::provider_login_start,
+            providers::provider_login_input,
+            providers::provider_login_cancel,
             tools::skills_overview,
             tools::skill_install,
             tools::skill_remove,

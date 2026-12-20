@@ -15,6 +15,7 @@ pub mod monitor;
 pub mod netcheck;
 pub mod paths;
 pub mod profile;
+pub mod providers;
 pub mod recording;
 pub mod sftp;
 pub mod skills;

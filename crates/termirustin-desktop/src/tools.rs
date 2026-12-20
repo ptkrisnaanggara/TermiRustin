@@ -758,9 +758,16 @@ async fn ai_context(app: &AppHandle, name: Option<&str>) -> ai::AiContext {
     ctx
 }
 
+async fn assistant() -> R<ai::Assistant> {
+    tauri::async_runtime::spawn_blocking(ai::Assistant::configured)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
 #[tauri::command]
 pub async fn ai_suggest(app: AppHandle, name: Option<String>, request: String) -> R<Suggestion> {
-    let assistant = ai::Assistant::from_env().map_err(err)?;
+    let assistant = assistant().await?;
     let ctx = ai_context(&app, name.as_deref()).await;
     let text = assistant
         .suggest_command(&request, &ctx)
@@ -780,7 +787,7 @@ pub async fn ai_suggest(app: AppHandle, name: Option<String>, request: String) -
 
 #[tauri::command]
 pub async fn ai_explain(app: AppHandle, name: Option<String>, text: String) -> R<String> {
-    let assistant = ai::Assistant::from_env().map_err(err)?;
+    let assistant = assistant().await?;
     let ctx = ai_context(&app, name.as_deref()).await;
     let prompt = format!(
         "Explain this terminal output, focusing on the last command and any error, and how to fix it:\n\n{text}"

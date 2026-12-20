@@ -541,3 +541,24 @@ pre.fingerprint { background: var(--well); padding: 12px; border-radius: var(--r
 .skill-agent.faded .t { color: var(--text-2); }
 .skill-try { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-top: 12px; }
 .skill-try code { font: 12px var(--mono); background: var(--well); padding: 2px 7px; border-radius: 5px; }
+
+/* ---------- AI providers ---------- */
+.providers { border: 1px solid var(--hair); border-radius: var(--r); }
+.provider { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 14px; align-items: center; padding: 12px 14px; }
+.provider + .provider { border-top: 1px solid var(--hair); }
+.provider.active { background: var(--primary-soft); }
+.provider-mark { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; font: 700 12px var(--mono); color: #fff; background: #6b6f7b; }
+.provider-mark.claude-code { background: linear-gradient(135deg, #d97757, #c25e3e); }
+.provider-mark.codex { background: linear-gradient(135deg, #2b2b30, #10a37f); }
+.provider-mark.claude-api { background: linear-gradient(135deg, #cc785c, #8f4b36); }
+.provider-main { min-width: 0; }
+.provider-main .t { font-weight: 650; display: flex; align-items: center; gap: 8px; }
+.provider-main .t .faint { font-weight: 450; font-size: 12px; }
+.provider-main .d { font-size: 12.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.provider-main .d.mono { font-size: 11.5px; color: var(--text-3); }
+.provider-btns { display: flex; gap: 6px; align-items: center; justify-content: flex-end; min-width: 150px; }
+.provider-btns .pill svg { width: 13px; height: 13px; }
+label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); cursor: pointer; }
+.login { display: grid; gap: 10px; }
+.login-out { max-height: 220px; min-height: 90px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 11.5px; margin: 0; }
+.login .row input { flex: 1; }

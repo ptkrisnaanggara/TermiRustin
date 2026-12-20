@@ -1198,7 +1198,7 @@ async function termSnippet(tab) {
 async function termAi(tab) {
   const req = await askText({ title: "AI command", label: `Describe what you want to do on ${tab.conn}. The command is inserted at the prompt; nothing runs until you press Enter.` });
   if (!req || !req.trim()) { tab.term.focus(); return; }
-  status("Asking Claude…");
+  status("Asking the AI…");
   try {
     const s = await call("ai_suggest", { name: tab.conn, request: req });
     status("");
@@ -1287,7 +1287,7 @@ function buildAiPanel() {
       h("button", { onclick: () => explain("Explain", "") }, "Explain")),
     log,
     h("div", { class: "ai-input" }, input, h("button", { class: "primary icon", title: "Ask", onclick: ask }, icon("up"))));
-  if (!log.children.length) say("bot", "I read the visible screen (or your selection) of the active tab. Suggested commands are inserted at the prompt — nothing runs until you press Enter.\nUses your own Claude API key (ANTHROPIC_API_KEY or `ant auth login`).");
+  if (!log.children.length) say("bot", "I read the visible screen (or your selection) of the active tab. Suggested commands are inserted at the prompt — nothing runs until you press Enter.\nRuns on the AI provider you signed in to under AI Agents.");
   return panel;
 }
 function toggleAi(force) {
@@ -1953,9 +1953,12 @@ sections.agents = {
     fill(v, page);
     const skillsCard = h("div", { class: "card" }, h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "Skills")), h("div", { class: "faint" }, "Loading…"));
     renderSkills(skillsCard);
+    const providersCard = h("div", { class: "card", id: "ai-providers" }, h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "AI providers")), h("div", { class: "faint" }, "Checking sign-in…"));
+    renderProviders(providersCard);
     call("agents_overview").then((d) => {
       const set = async (name, approved) => { try { await call("agent_set", { name, approved }); this.show(); } catch (e) { toast(e.message, "bad"); } };
       fill(page,
+        providersCard,
         h("div", { class: "card" },
           h("div", { class: "card-head" }, icon("link"), h("h2", {}, "Agent Bridge")),
           h("div", { class: "muted", style: "margin-bottom:10px" }, "Agents such as Claude Code reach your servers through the bridge. While this window is open, their commands run in a terminal tab labelled with the agent's name, so you see everything they do."),
@@ -1984,6 +1987,124 @@ sections.agents = {
     }, (e) => fill(page, h("div", { class: "alert bad" }, e.message)));
   },
 };
+
+// AI providers: the assistant runs on an account the person signs in to with
+// the provider's own tool. TermiRustin never sees the password or token.
+const PROVIDER_MARK = { "claude-code": "CC", codex: "CX", "claude-api": "API" };
+async function renderProviders(card) {
+  let d;
+  try { d = await call("providers_overview"); } catch (e) { fill(card, h("div", { class: "alert bad" }, e.message)); return; }
+  const redraw = () => renderProviders(card);
+  const use = async (id) => { try { await call("provider_use", { id }); redraw(); } catch (e) { toast(e.message, "bad"); } };
+  const rows = d.providers.map((p) => {
+    const active = d.active === p.id;
+    const state = p.signed_in
+      ? h("span", { class: "pill ok", title: p.account || "" }, "Signed in")
+      : p.installed ? h("span", { class: "pill" }, "Not signed in") : h("span", { class: "pill warn" }, "Not installed");
+    const btns = [];
+    if (!p.installed && !p.signed_in) {
+      btns.push(h("button", { class: "small", onclick: () => providerInstallHelp(p) }, "Install…"));
+    } else if (p.signed_in) {
+      if (p.installed) btns.push(h("button", { class: "small", onclick: async () => {
+        if (!(await dialog.ask(`Sign out of ${p.name} on this computer? This also signs ${p.name} itself out.`, { title: `Sign out of ${p.name}`, kind: "warning" }))) return;
+        try { await call("provider_logout", { id: p.id }); toast(`Signed out of ${p.name}`); } catch (e) { toast(e.message, "bad"); }
+        redraw();
+      } }, "Sign out"));
+    } else {
+      btns.push(h("button", { class: "small primary", onclick: () => providerLogin(p, false, redraw) }, "Sign in"));
+    }
+    if (d.chosen === p.id) btns.push(h("span", { class: "pill ok plain" }, icon("check"), "In use"));
+    else btns.push(h("button", { class: "small", disabled: !p.signed_in, title: p.signed_in ? "" : "Sign in first", onclick: () => use(p.id) }, "Use"));
+    return h("div", { class: "provider" + (active ? " active" : "") },
+      h("div", { class: "provider-mark " + p.id }, PROVIDER_MARK[p.id] || "AI"),
+      h("div", { class: "provider-main" },
+        h("div", { class: "t" }, p.name, h("span", { class: "faint" }, p.vendor), active ? h("span", { class: "badge ok" }, "assistant") : null),
+        h("div", { class: "d" }, p.signed_in && p.account ? p.account : p.plan),
+        h("div", { class: "d faint mono" }, p.installed ? `${p.version || p.path}` : `needs \`${p.install}\``)),
+      state, h("div", { class: "provider-btns" }, btns));
+  });
+  const auto = d.chosen === "auto";
+  fill(card,
+    h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "AI providers"), h("span", { class: "spacer" }),
+      h("label", { class: "check", title: "Use the first provider that is signed in" },
+        h("input", { type: "checkbox", checked: auto, onchange: (e) => use(e.target.checked ? "auto" : (d.active || "auto")) }), "Pick automatically")),
+    h("div", { class: "muted", style: "margin-bottom:10px" }, "Sign in once and the Terminal AI Assistant runs on that account. Signing in opens the provider's own page in your browser; TermiRustin never sees your password or token."),
+    h("div", { class: "providers" }, rows),
+    !d.active ? h("div", { class: "alert warn", style: "margin-top:12px" }, "No provider is signed in yet: the AI Assistant needs one.") : null);
+}
+
+function providerInstallHelp(p) {
+  modal({
+    title: `Install ${p.name}`,
+    body: h("div", {},
+      h("p", { class: "muted" }, `${p.name} is ${p.vendor}'s command-line tool. Install it, then come back and press Refresh.`),
+      h("pre", { class: "out" }, p.install),
+      h("div", { class: "row-btns" },
+        h("button", { class: "small", onclick: () => { navigator.clipboard.writeText(p.install); toast("Copied"); } }, icon("copy"), "Copy"),
+        h("button", { class: "small", onclick: () => openLink(p.docs) }, "Setup guide"))),
+    buttons: [{ label: "Close", class: "primary" }],
+  });
+}
+
+const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-B]|\r(?!\n)/g;
+async function providerLogin(p, device, done) {
+  let run = null, finished = false;
+  const out = h("pre", { class: "out login-out" });
+  const links = h("div", { class: "row-btns" });
+  const seen = new Set();
+  let text = "";
+  const code = h("input", { placeholder: "Paste the code from the browser here", class: "mono" });
+  const status = h("div", { class: "faint" }, "Starting…");
+  const send = async () => {
+    if (!code.value.trim() || !run) return;
+    try { await call("provider_login_input", { run, text: code.value }); code.value = ""; status.textContent = "Code sent…"; } catch (e) { toast(e.message, "bad"); }
+  };
+  code.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); send(); } });
+  const unlisten = await listen("provider-login", (ev) => {
+    const m = ev.payload;
+    if (m.run !== run) return;
+    if (m.kind === "out") {
+      text += m.text.replace(ANSI, "");
+      out.textContent = text.slice(-6000);
+      out.scrollTop = out.scrollHeight;
+      for (const url of text.match(/https:\/\/[^\s"'<>]+/g) || []) {
+        if (seen.has(url)) continue;
+        seen.add(url);
+        let host = url; try { host = new URL(url).host; } catch (_) {}
+        links.append(h("button", { class: "small primary", onclick: () => openLink(url) }, `Open ${host}`));
+      }
+      status.textContent = "Waiting for you to finish in the browser…";
+    } else {
+      finished = true;
+      status.textContent = m.ok ? "Done." : "Sign-in ended.";
+      close();
+      unlisten();
+      done();
+      if (m.ok) toast(`Signed in to ${p.name}`); else toast(`${p.name} sign-in did not finish`, "bad");
+    }
+  });
+  let closeModal = () => {};
+  closeModal = modal({
+    title: `Sign in to ${p.name}`,
+    wide: true,
+    body: h("div", { class: "login" },
+      h("p", { class: "muted" }, `${p.name} opens its sign-in page in your browser. If nothing opens, use the button below. When the page shows a code, paste it here.`),
+      links, out,
+      h("div", { class: "row nowrap" }, code, h("button", { onclick: send }, "Send code")),
+      p.device_login && !device ? h("div", { class: "faint" }, "Browser on another machine? ",
+        h("a", { href: "#", onclick: (e) => { e.preventDefault(); close(); setTimeout(() => providerLogin(p, true, done), 50); } }, "Sign in with a code instead")) : null,
+      status),
+    buttons: [{ label: "Cancel", value: "cancel" }],
+    onClose: () => { if (!finished) { cancel(); unlisten(); } },
+  });
+  function close() { closeModal(); }
+  function cancel() { if (run && !finished) call("provider_login_cancel", { run }).catch(() => {}); finished = true; }
+  try {
+    run = await call("provider_login_start", { id: p.id, device });
+  } catch (e) {
+    finished = true; unlisten(); close(); toast(e.message, "bad");
+  }
+}
 
 // Skills bundled with TermiRustin, installed into the skills folder of a coding agent.
 async function renderSkills(card) {
@@ -2098,7 +2219,8 @@ sections.settings = {
             .map(([k, x]) => h("div", { class: "kv-row" }, h("span", { class: "k" }, k), h("span", { class: "v" }, h("kbd", {}, x)))))),
       h("div", { class: "card" },
         h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "AI")),
-        h("div", { class: "muted" }, "TermiRustin uses your own Claude API access: run `ant auth login`, or set ANTHROPIC_API_KEY before starting the app. TERMIRUSTIN_AI_MODEL picks another model.")),
+        h("div", { class: "muted" }, "The assistant runs on the account you sign in to: Claude Code, Codex, or the Claude API. TERMIRUSTIN_AI_MODEL picks the Claude API model."),
+        h("div", { class: "row-btns" }, h("button", { onclick: () => go("agents") }, "AI providers…"))),
       h("div", { class: "card" },
         h("div", { class: "card-head" }, icon("info"), h("h2", {}, "About"), h("span", { class: "spacer" }),
           h("button", { onclick: () => go("about") }, "About TermiRustin")),

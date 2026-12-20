@@ -42,7 +42,7 @@ dan open source.
 | Kuota trafik | `quota set NAMA 1000 --reset-day 15`, `quota show NAMA` | Dari `vnstat` di server; tampil juga di dashboard monitor beserta proyeksi akhir periode |
 | Rekaman sesi | `connect --record`, `rec list/play/search/export` | Format asciicast v2 (bisa diputar `asciinema`). Setelah `rec vault init`, rekaman dienkripsi (`.tcast`) |
 | Sinkronisasi terenkripsi | `sync export FOLDER`, `sync import FOLDER [--dry-run]` | Koneksi, snippet, dan private key dalam satu file terenkripsi di folder bersama (Dropbox, iCloud Drive, Syncthing, …) |
-| AI (BYOK) | `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
+| AI (akun Anda) | `ai providers/login/logout/use`, `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
 | Tentang | `about [terms\|privacy\|mit\|apache\|third-party]` | Versi, author, lisensi, ringkasan syarat penggunaan dan privasi, atau teks lengkapnya |
 | Skill agen | `agent skill list/install/remove/license` | Pasang skill [security-audit](https://github.com/cloudflare/security-audit-skill) dari Cloudflare (MIT, ikut dalam aplikasi) ke Claude Code, Codex, OpenCode, GitHub Copilot, Antigravity, Pi |
 | Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain. Saat workspace terbuka, perintah agen berjalan di tab yang terlihat dan berlabel nama agen |
@@ -132,7 +132,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   kecepatan 1–8×, lewati jeda; cari teks di semua rekaman.
 - **Keys**: daftar key di `~/.ssh` dengan jenis dan fingerprint SHA-256, koneksi yang memakainya,
   salin public key, pasang ke server, dan buat key baru.
-- **AI Agents**: setujui/cabut agen, lihat log aktivitas. Selama aplikasi terbuka, perintah dari agen
+- **AI Agents**: kartu **AI providers** untuk sign in ke Claude Code, Codex, atau Claude API dan
+  memilih yang dipakai asisten. Setujui/cabut agen, lihat log aktivitas. Selama aplikasi terbuka, perintah dari agen
   (misalnya Claude Code lewat `termirustin agent serve`) berjalan di tab berlabel nama agen.
   Kartu **Skills** memasang atau menghapus skill security-audit dari Cloudflare untuk tiap agen
   coding yang terdeteksi di komputer Anda.
@@ -203,10 +204,28 @@ sudah ada di `known_hosts`. Jalankan sebagai service, atau panggil `net run` dar
 
 ## Asisten AI
 
-Memakai SDK resmi `anthropic` untuk Rust dan model `claude-opus-5-5` (ganti dengan
-`TERMIRUSTIN_AI_MODEL`). Kredensial dibaca dari `ant auth login` atau `ANTHROPIC_API_KEY`.
-Permintaan langsung dari komputer Anda ke API Claude. Fallback server-side aktif, sehingga jika
-model utama menolak, API mencoba model cadangan.
+Asisten berjalan di akun AI yang Anda pakai sendiri. Cukup sign in sekali, lewat kartu
+**AI providers** di halaman AI Agents atau dengan `termirustin ai login`:
+
+| Provider | Sign in dengan | Butuh |
+|---|---|---|
+| `claude-code` | Langganan Claude (Pro, Max, Team, Enterprise) | [Claude Code](https://code.claude.com/docs/en/setup) |
+| `codex` | Paket ChatGPT | [Codex CLI](https://developers.openai.com/codex/cli) |
+| `claude-api` | Akun Claude Console (tagihan API), atau `ANTHROPIC_API_KEY` | [`ant`](https://github.com/anthropics/anthropic-cli) |
+
+Sign-in dijalankan oleh tool resmi tiap provider (`claude auth login`, `codex login`,
+`ant auth login`), yang membuka halaman login di browser. TermiRustin tidak pernah melihat
+password atau token Anda. Asisten lalu bertanya lewat tool itu (Claude Code dan Codex, tanpa
+akses tool, di folder kosong) atau lewat SDK resmi `anthropic` untuk Rust (Claude API, model
+`claude-opus-5-5`, ganti dengan `TERMIRUSTIN_AI_MODEL`; fallback server-side aktif).
+Pilihan `auto` memakai provider pertama yang sudah sign in.
+
+```bash
+termirustin ai providers            # status sign-in tiap provider
+termirustin ai login claude-code    # atau: codex, claude-api (--device untuk login dengan kode)
+termirustin ai use codex            # atau: auto
+termirustin ai logout codex
+```
 
 ```bash
 termirustin ai suggest cari file lebih dari 1 GB di /var

@@ -1004,27 +1004,26 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let assistant = match ai::Assistant::from_env() {
-            Ok(a) => a,
-            Err(e) => {
-                self.overlay = Some(Overlay::Text {
-                    title: "AI".into(),
-                    body: format!("{e:#}"),
-                    scroll: 0,
-                    insert: None,
-                    danger: false,
-                });
-                return;
-            }
-        };
         let id = tab.id;
         let session = self.sessions.get(&tab.conn.name).cloned();
         let tx = self.tx.clone();
         self.overlay = Some(Overlay::Busy(match kind {
-            AiKind::Suggest => "Asking Claude for a command…".into(),
-            AiKind::Explain => "Asking Claude to explain…".into(),
+            AiKind::Suggest => "Asking the AI for a command…".into(),
+            AiKind::Explain => "Asking the AI to explain…".into(),
         }));
         tokio::spawn(async move {
+            // Choosing the provider may run its status command: keep it off this thread.
+            let assistant = match tokio::task::spawn_blocking(ai::Assistant::configured).await {
+                Ok(Ok(a)) => a,
+                Ok(Err(e)) => {
+                    let _ = tx.send(AppEvent::Ai(id, kind, Err(format!("{e:#}"))));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Ai(id, kind, Err(e.to_string())));
+                    return;
+                }
+            };
             let mut ctx = ai::AiContext::default();
             if let Some(s) = session
                 && let Ok(out) = s

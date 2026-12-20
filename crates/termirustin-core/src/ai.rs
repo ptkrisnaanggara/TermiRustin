@@ -1,8 +1,9 @@
-//! Terminal AI assistant (bring your own key).
+//! Terminal AI assistant (bring your own account).
 //!
-//! Requests go straight from this machine to the Claude API using the
-//! credentials the official SDK finds (`ANTHROPIC_API_KEY`, or a profile
-//! from `ant auth login`). Nothing passes through any TermiRustin server.
+//! Requests go straight from this machine to the provider the person signed
+//! in to (see [`crate::providers`]): the Claude API through the official SDK
+//! (`ANTHROPIC_API_KEY`, or a profile from `ant auth login`), or a signed-in
+//! Claude Code or Codex. Nothing passes through any TermiRustin server.
 //!
 //! The assistant only ever *suggests* commands; the caller decides whether to
 //! run them, and the CLI always asks first.
@@ -36,8 +37,13 @@ pub struct AiContext {
 }
 
 pub struct Assistant {
-    client: Client,
+    backend: Backend,
     model: String,
+}
+
+enum Backend {
+    Api(Client),
+    Tool(&'static crate::providers::Provider),
 }
 
 const NO_CREDENTIALS: &str =
@@ -49,7 +55,35 @@ impl Assistant {
     pub fn from_env() -> Result<Self> {
         let client = Client::from_env().context(NO_CREDENTIALS)?;
         let model = std::env::var("TERMIRUSTIN_AI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
-        Ok(Self { client, model })
+        Ok(Self {
+            backend: Backend::Api(client),
+            model,
+        })
+    }
+
+    /// The provider chosen in settings (`termirustin ai use`, or AI Agents in
+    /// the desktop app); `auto` picks the first one signed in. Blocks while
+    /// it checks sign-in state, so call it off the UI thread.
+    pub fn configured() -> Result<Self> {
+        Self::with_provider(crate::providers::resolve()?)
+    }
+
+    pub fn with_provider(p: &'static crate::providers::Provider) -> Result<Self> {
+        if p.id == "claude-api" {
+            return Self::from_env();
+        }
+        Ok(Self {
+            backend: Backend::Tool(p),
+            model: String::new(),
+        })
+    }
+
+    /// e.g. "Claude Code" — for "asked …" labels.
+    pub fn provider_name(&self) -> &'static str {
+        match &self.backend {
+            Backend::Api(_) => "Claude API",
+            Backend::Tool(p) => p.name,
+        }
     }
 
     /// Natural language → one shell command (not executed).
@@ -77,6 +111,10 @@ impl Assistant {
     }
 
     async fn ask(&self, system: &str, user: &str) -> Result<String> {
+        let client = match &self.backend {
+            Backend::Api(c) => c,
+            Backend::Tool(p) => return crate::providers::ask_tool(p, system, user).await,
+        };
         // Server-side fallbacks: if a safety classifier declines on the main
         // model, the API retries on a fallback model instead of failing.
         let params =
@@ -84,21 +122,15 @@ impl Assistant {
                 .system(system)
                 .add_beta("server-side-fallback-2026-07-01")
                 .fallbacks(BetaFallbacksParam::Default);
-        let message = self
-            .client
-            .beta()
-            .messages()
-            .create(params)
-            .await
-            .map_err(|e| {
-                // The client is built lazily: missing credentials surface here.
-                let text = e.to_string();
-                if text.contains("no credential") {
-                    anyhow::anyhow!(NO_CREDENTIALS)
-                } else {
-                    anyhow::Error::new(e)
-                }
-            })?;
+        let message = client.beta().messages().create(params).await.map_err(|e| {
+            // The client is built lazily: missing credentials surface here.
+            let text = e.to_string();
+            if text.contains("no credential") {
+                anyhow::anyhow!(NO_CREDENTIALS)
+            } else {
+                anyhow::Error::new(e)
+            }
+        })?;
 
         match message.stop_reason {
             Some(BetaStopReason::Refusal) => bail!("the model declined this request"),
