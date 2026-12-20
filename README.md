@@ -44,6 +44,7 @@ dan open source.
 | Sinkronisasi terenkripsi | `sync export FOLDER`, `sync import FOLDER [--dry-run]` | Koneksi, snippet, dan private key dalam satu file terenkripsi di folder bersama (Dropbox, iCloud Drive, Syncthing, …) |
 | AI (BYOK) | `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
 | Tentang | `about [terms\|privacy\|mit\|apache\|third-party]` | Versi, author, lisensi, ringkasan syarat penggunaan dan privasi, atau teks lengkapnya |
+| Skill agen | `agent skill list/install/remove/license` | Pasang skill [security-audit](https://github.com/cloudflare/security-audit-skill) dari Cloudflare (MIT, ikut dalam aplikasi) ke Claude Code, Codex, OpenCode, GitHub Copilot, Antigravity, Pi |
 | Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain. Saat workspace terbuka, perintah agen berjalan di tab yang terlihat dan berlabel nama agen |
 
 ## Instalasi
@@ -133,6 +134,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   salin public key, pasang ke server, dan buat key baru.
 - **AI Agents**: setujui/cabut agen, lihat log aktivitas. Selama aplikasi terbuka, perintah dari agen
   (misalnya Claude Code lewat `termirustin agent serve`) berjalan di tab berlabel nama agen.
+  Kartu **Skills** memasang atau menghapus skill security-audit dari Cloudflare untuk tiap agen
+  coding yang terdeteksi di komputer Anda.
 - **Sync**: ekspor/impor bundel terenkripsi ke folder yang disinkronkan antar perangkat.
 - **Settings**: tema, ukuran font terminal, daftar pintasan, status AI, versi.
 - **About**: versi, author, tautan ke kode sumber, laporan bug, dan rilis; teks lengkap lisensi MIT dan
@@ -225,6 +228,23 @@ termirustin agent revoke web         # cabut izin, berlaku pada panggilan beriku
 
 Tools yang tersedia: `list_connections`, `run_command`, `server_metrics`, `list_directory`,
 `read_file`, `docker_containers`, `ssh_security_audit`.
+
+### Skill security-audit
+
+TermiRustin membawa skill [security-audit](https://github.com/cloudflare/security-audit-skill)
+dari Cloudflare (lisensi MIT, versi `ff8913c`, salinan di `third_party/security-audit-skill/`).
+Skill ini membuat agen coding bisa menjawab pertanyaan keamanan, meninjau perubahan, dan
+mengaudit seluruh codebase. Butuh Node.js 18+ dan git.
+
+```bash
+termirustin agent skill list                          # status per agen
+termirustin agent skill install security-audit        # ke semua agen yang terdeteksi
+termirustin agent skill install security-audit --for claude-code
+termirustin agent skill remove security-audit --for codex
+```
+
+Lalu, di agen Anda: `security audit this codebase`. Skill ini membaca kode yang mungkin tidak
+tepercaya; Cloudflare menyarankan menjalankan agen di container atau VM sekali pakai.
 
 Aturannya:
 - Setiap agen harus di-approve dulu berdasarkan namanya. Agen yang belum di-approve ditolak, lalu

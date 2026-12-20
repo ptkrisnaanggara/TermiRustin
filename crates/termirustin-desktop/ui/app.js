@@ -1951,6 +1951,8 @@ sections.agents = {
     head([icon("bot", "lg"), "AI Agents"], [h("button", { class: "ghost", onclick: () => this.show() }, icon("refresh"), "Refresh")]);
     const page = h("div", { class: "page narrow" });
     fill(v, page);
+    const skillsCard = h("div", { class: "card" }, h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "Skills")), h("div", { class: "faint" }, "Loading…"));
+    renderSkills(skillsCard);
     call("agents_overview").then((d) => {
       const set = async (name, approved) => { try { await call("agent_set", { name, approved }); this.show(); } catch (e) { toast(e.message, "bad"); } };
       fill(page,
@@ -1967,6 +1969,7 @@ sections.agents = {
             h("div", { style: "flex:1" }, h("div", { class: "t" }, a.name), h("div", { class: "d" }, "Approved " + a.approved_at)),
             h("span", { class: "pill ok" }, "Approved"), h("button", { class: "small danger", onclick: () => set(a.name, false) }, "Revoke"))),
           !d.registry.pending.length && !d.registry.approved.length ? h("div", { class: "empty" }, "No agent has asked yet.") : null),
+        skillsCard,
         h("div", { class: "card" },
           h("div", { class: "card-head" }, icon("server"), h("h2", {}, "Servers agents may use")),
           d.allowed.length ? h("div", { class: "row" }, d.allowed.map((n) => h("span", { class: "chip" }, n))) : h("div", { class: "faint" }, "None. Turn it on per connection under its Settings.")),
@@ -1981,6 +1984,55 @@ sections.agents = {
     }, (e) => fill(page, h("div", { class: "alert bad" }, e.message)));
   },
 };
+
+// Skills bundled with TermiRustin, installed into the skills folder of a coding agent.
+async function renderSkills(card) {
+  let d;
+  try { d = await call("skills_overview"); } catch (e) { fill(card, h("div", { class: "alert bad" }, e.message)); return; }
+  const redraw = () => renderSkills(card);
+  const act = async (cmd, args, done) => {
+    try { const path = await call(cmd, args); toast(done + " " + path, "ok"); } catch (e) { toast(e.message, "bad"); }
+    redraw();
+  };
+  const missing = d.tools.filter(([, v]) => !v).map(([t]) => t);
+  fill(card,
+    h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "Skills"), h("span", { class: "spacer" }),
+      h("span", { class: "faint" }, "for coding agents on this computer")),
+    d.skills.map((s) => {
+      const mb = (s.bytes / 1048576).toFixed(1);
+      const rows = s.status.map((st) => {
+        const pill = st.state === "installed" ? h("span", { class: "pill ok" }, "Installed")
+          : st.state === "different" ? h("span", { class: "pill warn", title: "A folder with this name exists and differs from the bundled copy" }, "Other copy")
+          : h("span", { class: "pill" }, st.detected ? "Not installed" : "Not set up");
+        const btn = st.state === "installed"
+          ? h("button", { class: "small", onclick: () => act("skill_remove", { skill: s.id, harness: st.harness }, "Removed") }, "Remove")
+          : st.state === "different"
+            ? h("button", { class: "small", onclick: async () => {
+                if (await dialog.ask(`${st.path} differs from the bundled copy (another version, or edited). Replace it with the bundled version?`, { title: `Replace the ${s.id} skill of ${st.name}`, kind: "warning" }))
+                  act("skill_install", { skill: s.id, harness: st.harness, replace: true }, "Installed in");
+              } }, "Replace")
+            : h("button", { class: "small" + (st.detected ? " primary" : ""), onclick: () => act("skill_install", { skill: s.id, harness: st.harness, replace: false }, "Installed in") }, "Install");
+        return h("div", { class: "skill-agent" + (st.detected ? "" : " faded") },
+          h("span", { class: "t" }, st.name), h("span", { class: "path mono", title: st.path }, st.path), pill, btn);
+      });
+      return h("div", { class: "skill" },
+        h("div", { class: "skill-top" },
+          h("div", { class: "skill-ic" }, icon("shield")),
+          h("div", { style: "flex:1;min-width:0" },
+            h("div", { class: "t" }, s.name, h("span", { class: "badge" }, s.publisher), h("span", { class: "badge info" }, s.license)),
+            h("div", { class: "muted" }, s.summary),
+            h("div", { class: "faint", style: "margin-top:4px" }, `${s.id} · ${s.files} files, ${mb} MB · upstream ${s.commit.slice(0, 7)} · needs ${s.needs.join(" and ")}`))),
+        h("div", { class: "skill-agents" }, rows),
+        h("div", { class: "skill-try" }, h("span", { class: "faint" }, "Then ask the agent, from outside the repository to check:"),
+          s.examples.map((x) => h("code", {}, x))),
+        h("div", { class: "alert", style: "margin-top:10px" }, icon("shield"),
+          h("div", {}, "The skill reads code you may not trust with an agent that can run commands as you. Cloudflare recommends running the agent in a disposable container or VM, with the repository mounted read-only. A full audit starts many sub-agents and uses your model provider's quota.")),
+        h("div", { class: "row-btns" },
+          h("button", { class: "small", onclick: () => openLink(s.source) }, icon("code"), "Source"),
+          h("button", { class: "small", onclick: async () => modal({ title: `${s.name}: license (${s.license})`, wide: true, body: h("pre", { class: "license-text" }, await call("skill_license", { skill: s.id })), buttons: [{ label: "Close", class: "primary" }] }) }, "License")));
+    }),
+    missing.length ? h("div", { class: "alert bad", style: "margin-top:10px" }, `Not found on this computer: ${missing.join(", ")}. The skill's scripts need Node.js 18+ and git.`) : null);
+}
 
 // ---------- sync ----------
 

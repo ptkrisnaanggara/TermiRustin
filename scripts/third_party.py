@@ -24,6 +24,10 @@ out = ["# Third-party licenses", "",
        "## JavaScript (bundled in the desktop app)", "",
        "| Component | Version | License | Source |", "|---|---|---|---|"]
 out += [f"| {n} | {v} | {l} | {r} |" for n, v, l, r in js]
+out += ["", "## Agent skills (bundled, installed on request)", "",
+        "| Component | Version | License | Source |", "|---|---|---|---|",
+        "| security-audit (Cloudflare) | ff8913c | MIT | https://github.com/cloudflare/security-audit-skill |",
+        "", "Full text: `third_party/security-audit-skill/LICENSE`."]
 out += ["", f"## Rust crates ({len(rows)})", "",
         "| Crate | Version | License | Source |", "|---|---|---|---|"]
 out += [f"| {n} | {v} | {l.replace('|', '/')} | {r} |" for n, v, l, r in rows]

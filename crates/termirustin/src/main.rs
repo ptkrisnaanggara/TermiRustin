@@ -484,6 +484,38 @@ enum AgentCmd {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Skills for coding agents bundled with TermiRustin (e.g. Cloudflare's security-audit).
+    Skill {
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// List the bundled skills and where each one is installed.
+    #[command(alias = "ls")]
+    List,
+    /// Install a skill into the skills directory of one or more agents.
+    Install {
+        /// The skill, e.g. security-audit.
+        skill: String,
+        /// Agents: claude-code, codex, opencode, copilot, antigravity, omp
+        /// (default: every agent set up on this computer).
+        #[arg(long = "for", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Replace a different copy (another version, or edited) of the skill.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Remove a skill that TermiRustin installed (only an unchanged copy).
+    Remove {
+        skill: String,
+        #[arg(long = "for", value_name = "AGENT", required = true)]
+        agents: Vec<String>,
+    },
+    /// Print a skill's license.
+    License { skill: String },
 }
 
 static ACCEPT_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1435,8 +1467,95 @@ fn print_sync_report(r: &sync::Report, dry_run: bool) {
     }
 }
 
+fn skill_cmd(action: SkillCmd) -> Result<()> {
+    use termirustin_core::skills::{self, State};
+    match action {
+        SkillCmd::List => {
+            for s in skills::catalog() {
+                let (files, bytes) = skills::size(&s);
+                println!("{} — {} by {} ({})", s.id, s.name, s.publisher, s.license);
+                println!("  {}", s.summary);
+                println!("  source {} @ {}", s.source, &s.commit[..7]);
+                println!(
+                    "  {files} files, {} KiB; needs {}",
+                    bytes / 1024,
+                    s.needs.join(", ")
+                );
+                for st in skills::status(&s)? {
+                    let state = match st.state {
+                        State::Installed => "installed",
+                        State::Different => "different copy present",
+                        State::NotInstalled if st.detected => "not installed",
+                        State::NotInstalled => "not installed (agent not set up)",
+                    };
+                    println!("  {:<16} {:<34} {}", st.name, state, st.path.display());
+                }
+                println!("  try: {}", s.examples.join(" | "));
+            }
+            for (tool, v) in skills::tool_versions() {
+                println!("{tool}: {}", v.unwrap_or_else(|| "not found".into()));
+            }
+            Ok(())
+        }
+        SkillCmd::Install {
+            skill,
+            agents,
+            replace,
+        } => {
+            let s = skills::find(&skill)?;
+            let agents = if agents.is_empty() {
+                let found: Vec<String> = skills::status(&s)?
+                    .into_iter()
+                    .filter(|st| st.detected)
+                    .map(|st| st.harness.to_string())
+                    .collect();
+                if found.is_empty() {
+                    bail!(
+                        "no coding agent found on this computer; name one with --for (e.g. --for claude-code)"
+                    );
+                }
+                found
+            } else {
+                agents
+            };
+            for a in &agents {
+                let path = skills::install(&s, a, replace)?;
+                println!(
+                    "Installed {} for {}: {}",
+                    s.id,
+                    skills::harness(a)?.name,
+                    path.display()
+                );
+            }
+            println!(
+                "Start a new agent session to load it. Try: \"{}\"",
+                s.examples[0]
+            );
+            for (tool, v) in skills::tool_versions() {
+                if v.is_none() {
+                    eprintln!("note: the skill's scripts need {tool}, which was not found");
+                }
+            }
+            Ok(())
+        }
+        SkillCmd::Remove { skill, agents } => {
+            let s = skills::find(&skill)?;
+            for a in &agents {
+                let path = skills::uninstall(&s, a)?;
+                println!("Removed {}", path.display());
+            }
+            Ok(())
+        }
+        SkillCmd::License { skill } => {
+            print!("{}", skills::find(&skill)?.license_text);
+            Ok(())
+        }
+    }
+}
+
 async fn agent_cmd(store: &mut Store, action: AgentCmd) -> Result<()> {
     match action {
+        AgentCmd::Skill { action } => skill_cmd(action),
         AgentCmd::Serve { read_only } => bridge::Bridge::new(read_only)?.serve_stdio().await,
         AgentCmd::Allow { name } | AgentCmd::Revoke { name } if store.get(&name).is_none() => {
             bail!("no connection named '{name}'")

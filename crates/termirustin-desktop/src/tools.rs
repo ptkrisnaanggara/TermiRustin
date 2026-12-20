@@ -1003,6 +1003,78 @@ pub fn agents_overview() -> R<AgentsView> {
     })
 }
 
+#[derive(Serialize)]
+pub struct SkillView {
+    #[serde(flatten)]
+    skill: termirustin_core::skills::Skill,
+    files: usize,
+    bytes: u64,
+    status: Vec<termirustin_core::skills::Status>,
+}
+
+#[derive(Serialize)]
+pub struct SkillsView {
+    skills: Vec<SkillView>,
+    tools: Vec<(&'static str, Option<String>)>,
+}
+
+/// Bundled agent skills and where each one is installed.
+#[tauri::command]
+pub async fn skills_overview() -> R<SkillsView> {
+    use termirustin_core::skills;
+    tauri::async_runtime::spawn_blocking(|| -> R<SkillsView> {
+        let mut out = Vec::new();
+        for skill in skills::catalog() {
+            let (files, bytes) = skills::size(&skill);
+            let status = skills::status(&skill).map_err(err)?;
+            out.push(SkillView {
+                skill,
+                files,
+                bytes,
+                status,
+            });
+        }
+        Ok(SkillsView {
+            skills: out,
+            tools: skills::tool_versions(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn skill_install(skill: String, harness: String, replace: bool) -> R<String> {
+    use termirustin_core::skills;
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = skills::find(&skill).map_err(err)?;
+        let path = skills::install(&s, &harness, replace).map_err(err)?;
+        Ok(path.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn skill_remove(skill: String, harness: String) -> R<String> {
+    use termirustin_core::skills;
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = skills::find(&skill).map_err(err)?;
+        let path = skills::uninstall(&s, &harness).map_err(err)?;
+        Ok(path.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn skill_license(skill: String) -> R<String> {
+    Ok(termirustin_core::skills::find(&skill)
+        .map_err(err)?
+        .license_text
+        .to_string())
+}
+
 #[tauri::command]
 pub fn agent_set(name: String, approved: bool) -> R<()> {
     let mut reg = agents::Registry::load_default().map_err(err)?;

@@ -12,7 +12,15 @@ so a given build uses a subset of it.
 | xterm.js (@xterm/xterm) | 6.0.0 | MIT | https://github.com/xtermjs/xterm.js |
 | @xterm/addon-fit | 0.11.0 | MIT | https://github.com/xtermjs/xterm.js |
 
-## Rust crates (734)
+## Agent skills (bundled, installed on request)
+
+| Component | Version | License | Source |
+|---|---|---|---|
+| security-audit (Cloudflare) | ff8913c | MIT | https://github.com/cloudflare/security-audit-skill |
+
+Full text: `third_party/security-audit-skill/LICENSE`.
+
+## Rust crates (736)
 
 | Crate | Version | License | Source |
 |---|---|---|---|
@@ -281,6 +289,8 @@ so a given build uses a subset of it.
 | idna | 1.1.0 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT | https://github.com/hsivonen/idna_adapter |
 | image | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
+| include_dir | 0.7.4 | MIT | https://github.com/Michael-F-Bryan/include_dir |
+| include_dir_macros | 0.7.4 | MIT | https://github.com/Michael-F-Bryan/include_dir |
 | indexmap | 1.9.3 | Apache-2.0 OR MIT | https://github.com/bluss/indexmap |
 | indexmap | 2.15.0 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/indexmap |
 | indoc | 2.0.9 | MIT OR Apache-2.0 | https://github.com/dtolnay/indoc |

@@ -1,0 +1,2 @@
+# The bundled agent skill parses its Markdown line by line: keep LF endings everywhere.
+third_party/** text eol=lf

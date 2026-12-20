@@ -527,3 +527,17 @@ pre.fingerprint { background: var(--well); padding: 12px; border-radius: var(--r
 .md th, .md td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--hair); vertical-align: top; }
 .md th { color: var(--text-2); font-weight: 600; }
 @media (max-width: 900px) { .about-points { grid-template-columns: 1fr; } }
+
+/* ---------- agent skills ---------- */
+.skill + .skill { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--hair); }
+.skill-top { display: flex; gap: 14px; align-items: flex-start; }
+.skill-ic { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--primary-soft); color: var(--primary); flex: none; }
+.skill-top .t { font-weight: 650; display: flex; align-items: center; gap: 8px; margin-bottom: 3px; }
+.skill-agents { margin-top: 12px; border: 1px solid var(--hair); border-radius: var(--r); }
+.skill-agent { display: grid; grid-template-columns: 130px minmax(0, 1fr) auto 84px; gap: 12px; align-items: center; padding: 8px 12px; }
+.skill-agent + .skill-agent { border-top: 1px solid var(--hair); }
+.skill-agent .path { color: var(--text-3); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skill-agent button { justify-content: center; }
+.skill-agent.faded .t { color: var(--text-2); }
+.skill-try { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-top: 12px; }
+.skill-try code { font: 12px var(--mono); background: var(--well); padding: 2px 7px; border-radius: 5px; }

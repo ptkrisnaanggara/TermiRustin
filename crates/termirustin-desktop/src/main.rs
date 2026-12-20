@@ -77,6 +77,10 @@ fn main() {
             tools::sync_import,
             tools::agents_overview,
             tools::agent_set,
+            tools::skills_overview,
+            tools::skill_install,
+            tools::skill_remove,
+            tools::skill_license,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TermiRustin");

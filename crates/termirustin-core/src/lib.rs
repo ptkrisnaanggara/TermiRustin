@@ -17,6 +17,7 @@ pub mod paths;
 pub mod profile;
 pub mod recording;
 pub mod sftp;
+pub mod skills;
 pub mod snippets;
 pub mod ssh;
 pub mod sshconfig;
