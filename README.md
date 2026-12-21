@@ -299,6 +299,25 @@ crates/
 `cargo build` dan `cargo test` di root hanya membangun core dan CLI, supaya tidak butuh WebKitGTK.
 Aplikasi desktop dibangun dengan `cargo build -p termirustin-desktop`.
 
+## Tanda tangan macOS
+
+Tanpa tanda tangan, Gatekeeper menolak membuka aplikasi (solusinya:
+`xattr -dr com.apple.quarantine /Applications/TermiRustin.app`). Workflow rilis menandatangani
+dan menotarisasi aplikasi Mac secara otomatis begitu secret berikut ada di
+**Settings → Secrets and variables → Actions** repositori:
+
+| Secret | Isi |
+|---|---|
+| `APPLE_CERTIFICATE` | Sertifikat *Developer ID Application* (`.p12`) dalam base64: `base64 -i cert.p12 \| pbcopy` |
+| `APPLE_CERTIFICATE_PASSWORD` | Password yang dipakai saat mengekspor `.p12` |
+| `APPLE_SIGNING_IDENTITY` | Nama sertifikat, mis. `Developer ID Application: Nama Anda (TEAMID)` |
+| `APPLE_ID` | Email Apple ID akun developer (untuk notarisasi) |
+| `APPLE_PASSWORD` | *App-specific password* dari account.apple.com (bukan password Apple ID) |
+| `APPLE_TEAM_ID` | Team ID 10 karakter dari developer.apple.com → Membership |
+
+Butuh keanggotaan Apple Developer Program. Tanpa secret ini, rilis tetap dibangun tanpa tanda
+tangan. Langkah "Check signature (macOS)" di log Actions menunjukkan hasilnya.
+
 ## Website
 
 Situs proyek (<https://ptkrisnaanggara.github.io/TermiRustin/>) ada di folder `docs/` (`index.html`,

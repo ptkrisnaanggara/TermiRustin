@@ -72,7 +72,35 @@ jobs:
       - name: Build desktop app
         working-directory: crates/termirustin-desktop
         shell: bash
-        run: npx --yes "$TAURI_CLI" build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        # macOS: signed with Developer ID and notarized when the APPLE_* secrets
+        # are set (see README, "Tanda tangan macOS"); unsigned otherwise.
+        env:
+          S_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          S_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          S_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          S_APPLE_ID: ${{ secrets.APPLE_ID }}
+          S_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          S_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = macOS ] && [ -n "$S_APPLE_CERTIFICATE" ]; then
+            export APPLE_CERTIFICATE="$S_APPLE_CERTIFICATE"
+            export APPLE_CERTIFICATE_PASSWORD="$S_APPLE_CERTIFICATE_PASSWORD"
+            export APPLE_SIGNING_IDENTITY="$S_APPLE_SIGNING_IDENTITY"
+            if [ -n "$S_APPLE_ID" ]; then
+              export APPLE_ID="$S_APPLE_ID" APPLE_PASSWORD="$S_APPLE_PASSWORD" APPLE_TEAM_ID="$S_APPLE_TEAM_ID"
+            fi
+            echo "Signing as $APPLE_SIGNING_IDENTITY"
+          fi
+          npx --yes "$TAURI_CLI" build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Check signature (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP=target/${{ matrix.target }}/release/bundle/macos/TermiRustin.app
+          codesign -dv --verbose=2 "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|Signature" || true
+          spctl -a -vv "$APP" 2>&1 || echo "Not accepted by Gatekeeper (unsigned build, or not notarized)."
 
       - name: Build CLI
         shell: bash
