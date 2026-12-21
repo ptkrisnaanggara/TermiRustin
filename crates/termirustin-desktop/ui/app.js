@@ -870,18 +870,52 @@ function editConnection(c) {
     quota: f("quota", c && c.quota ? c.quota.limit_gb : "", { type: "number", min: "0", placeholder: "GB per month (needs vnstat)" }),
     reset: f("reset", c && c.quota ? c.quota.reset_day : "1", { type: "number", min: "1", max: "31", style: "width:70px" }),
   };
+  // Private key: pick one of the keys in ~/.ssh, or browse for any file.
+  let sshDir = null;
+  const keyList = call("keys_list").catch(() => []);
+  keyList.then((ks) => { if (ks.length) sshDir = ks[0].path.replace(/[\\/][^\\/]*$/, ""); });
   const browse = h("button", { class: "small", onclick: async () => {
-    const p = await dialog.open({ title: "Choose a private key", multiple: false, directory: false });
+    let defaultPath = sshDir;
+    if (!defaultPath) { try { defaultPath = (await T.path.homeDir()).replace(/[\\/]$/, "") + "/.ssh"; } catch (_) {} }
+    const p = await dialog.open({ title: "Choose a private key", multiple: false, directory: false, defaultPath: defaultPath || undefined });
     if (p) fields.identity_file.value = p;
   } }, "Browse…");
+  const keyMenu = h("div", { class: "dropdown", hidden: true });
+  const closeMenu = () => { keyMenu.hidden = true; document.removeEventListener("mousedown", outside, true); };
+  const outside = (e) => { if (!keyMenu.contains(e.target) && e.target !== keysBtn && !keysBtn.contains(e.target)) closeMenu(); };
+  const choose = (path) => { fields.identity_file.value = path; closeMenu(); fields.identity_file.dispatchEvent(new Event("input")); };
+  const keysBtn = h("button", { class: "small", title: "Choose one of your SSH keys", onclick: async () => {
+    if (!keyMenu.hidden) { closeMenu(); return; }
+    const ks = (await keyList).filter((k) => k.has_private);
+    const current = fields.identity_file.value.trim();
+    fill(keyMenu,
+      ks.length ? ks.map((k) => h("button", { class: "dropdown-item" + (current === k.path ? " on" : ""), onclick: () => choose(k.path) },
+        icon("key"),
+        h("span", { class: "dd-main" }, h("span", { class: "t" }, k.name, h("span", { class: "badge info" }, k.algorithm)),
+          h("span", { class: "d mono" }, k.fingerprint)),
+        current === k.path ? icon("check") : null))
+        : h("div", { class: "dropdown-empty" }, "No keys in ~/.ssh yet."),
+      h("div", { class: "dropdown-sep" }),
+      h("button", { class: "dropdown-item", onclick: () => choose("") }, icon("x"), h("span", { class: "dd-main" }, h("span", { class: "t" }, "No key file"), h("span", { class: "d" }, "Use ssh-agent, default keys, or a password"))),
+      h("button", { class: "dropdown-item", onclick: () => { closeMenu(); browse.click(); } }, icon("folder"), h("span", { class: "dd-main" }, h("span", { class: "t" }, "Browse…"))));
+    // On the page itself: the modal's scrolling body would clip it, and its
+    // animation transform would shift a fixed position.
+    if (!keyMenu.isConnected) document.body.append(keyMenu);
+    const r = keysBtn.getBoundingClientRect();
+    keyMenu.style.top = `${r.bottom + 4}px`;
+    keyMenu.style.right = `${window.innerWidth - browse.getBoundingClientRect().right}px`;
+    keyMenu.hidden = false;
+    document.addEventListener("mousedown", outside, true);
+  } }, icon("key"), "Keys");
   const row = (label, el) => [h("label", {}, label), el];
   modal({
+    onClose: () => keyMenu.remove(),
     title: c ? `Edit ${c.name}` : "New connection",
     body: h("div", { class: "form" },
       row("Name", fields.name),
       row("Destination", fields.destination),
       row("Group", fields.group),
-      row("Private key", h("div", { class: "row nowrap" }, fields.identity_file, browse)),
+      row("Private key", h("div", { class: "row nowrap key-pick" }, fields.identity_file, keysBtn, browse)),
       row("Jump host", fields.proxy_jump),
       row("Tags", fields.tags),
       row("Notes", fields.notes),
