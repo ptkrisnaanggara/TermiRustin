@@ -6261,7 +6261,7 @@ dependencies = [
 
 [[package]]
 name = "termirustin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6285,7 +6285,7 @@ dependencies = [
 
 [[package]]
 name = "termirustin-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anthropic",
  "anyhow",
@@ -6311,7 +6311,7 @@ dependencies = [
 
 [[package]]
 name = "termirustin-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

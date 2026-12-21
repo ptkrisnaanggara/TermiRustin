@@ -1,5 +1,13 @@
 Rilis TermiRustin: aplikasi desktop (Tauri) dan CLI/TUI `termirustin` untuk Linux, macOS, dan Windows.
 
+## Yang baru di v0.2.0
+
+- **AI providers**: sign in ke Claude Code, Codex, atau Claude API dari halaman AI Agents
+  (atau `termirustin ai login`); asisten AI memakai akun itu. TermiRustin tidak menyimpan token.
+- **Skill security-audit** dari Cloudflare: pasang ke Claude Code, Codex, OpenCode, GitHub Copilot,
+  Antigravity, atau Pi dari kartu Skills (atau `termirustin agent skill install`).
+- Workflow rilis siap menandatangani dan menotarisasi aplikasi macOS bila secret `APPLE_*` diisi.
+
 ## Unduh
 
 | Sistem | Aplikasi desktop | CLI |
@@ -12,7 +20,7 @@ Cek integritas file dengan `SHA256SUMS.txt`.
 
 ## Catatan instalasi
 
-- **Build ini belum ditandatangani (unsigned).**
+- **Build ini belum ditandatangani (unsigned)**, kecuali secret tanda tangan macOS sudah diisi.
   - **macOS**: Gatekeeper akan menolak membuka aplikasi. Setelah menyalin ke Applications, jalankan
     `xattr -dr com.apple.quarantine /Applications/TermiRustin.app`, atau klik kanan → Open.
   - **Windows**: SmartScreen bisa menampilkan peringatan; pilih *More info* → *Run anyway*.
