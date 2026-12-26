@@ -1,37 +1,34 @@
 Rilis TermiRustin: aplikasi desktop (Tauri) dan CLI/TUI `termirustin` untuk Linux, macOS, dan Windows.
 
-## Yang baru di v0.2.1
+## Yang baru di v0.2.2
 
-Rilis perbaikan bug; disarankan untuk semua pengguna.
+Rilis perbaikan bug; disarankan untuk semua pengguna. Dari versi sebelum v0.2.1, baca juga
+[catatan v0.2.1](https://github.com/ptkrisnaanggara/TermiRustin/releases/tag/v0.2.1): ada langkah
+untuk password yang mungkin tersimpan di riwayat perintah.
 
 **Keamanan**
 
-- Password yang diketik di shell (mis. untuk `sudo`) tidak lagi masuk riwayat perintah. **Riwayat dari
-  versi lama tidak dibersihkan otomatis**: periksa dengan `termirustin history NAMA`, dan ganti
-  password yang muncul di sana.
-- Impor sinkronisasi tidak lagi menyalakan izin agen AI; izin diatur per perangkat.
-- Analisis log login tidak bisa dikelabui nama user palsu, dan menghitung baris yang diulang.
-
-**Data dan transfer**
-
-- Hasil edit file remote tetap disimpan lokal bila gagal ditulis ke server.
-- Memasang key tidak lagi merusak baris terakhir `authorized_keys`.
-- Transfer yang gagal tidak meninggalkan file atau folder setengah jadi.
-- Key bernama sama dari folder berbeda tidak lagi tertukar saat sinkronisasi.
+- Enter pada tombol Cancel di dialog host key tidak lagi mempercayai server itu.
+- `sz` dari server baru menerima file setelah Anda menyetujuinya.
+- Perintah agen AI tidak lagi diketik ke program yang masih berjalan di tab.
 
 **Koneksi dan agen**
 
-- Sambung ulang otomatis bila koneksi putus atau tujuan profil diubah.
-- Waktu menjawab pertanyaan host key tidak lagi dihitung sebagai timeout.
-- Key milik profil dicoba sebelum key lain di ssh-agent.
-- Perintah agen AI tidak lagi menggantung pada output tanpa baris baru atau yang sangat besar.
+- Perintah yang melewati batas waktu atau dibatalkan juga dihentikan di server.
+- Mengganti nama koneksi ikut memperbarui jump host, riwayat, hasil netcheck, dan tab terbuka.
+- Agent Bridge melayani beberapa panggilan sekaligus dan bisa dibatalkan.
+- Perintah agen berjalan di shell `fish`.
+- Disconnect selalu mengakhiri terminalnya; reconnect yang gagal tidak menghilangkan tab.
+
+**Data**
+
+- Editor file mempertahankan baris CRLF, dan menyimpan salinan bila koneksi putus saat menulis.
+- Aplikasi desktop bertanya sebelum ditutup saat terminal aktif, dan menyelesaikan rekaman.
+- Saran AI beberapa baris disisipkan apa adanya, tidak digabung dengan `&&`.
 
 **Perubahan perilaku**
 
-- `~/.ssh/config` dibaca seperti OpenSSH: nilai pertama yang cocok menang.
-- Snippet beberapa baris ditolak bila shell akan langsung menjalankannya.
-
-**Baru**: private key di New connection bisa dipilih dari Keys atau lewat Browse.
+- Trafik bridge, kontainer, dan VPN tidak lagi dihitung ganda: angka monitor dan kuota bisa turun.
 
 ## Unduh
 
