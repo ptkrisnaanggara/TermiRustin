@@ -1,34 +1,37 @@
 Rilis TermiRustin: aplikasi desktop (Tauri) dan CLI/TUI `termirustin` untuk Linux, macOS, dan Windows.
 
-## Yang baru di v0.2.2
+## Yang baru di v0.3.0
 
-Rilis perbaikan bug; disarankan untuk semua pengguna. Dari versi sebelum v0.2.1, baca juga
-[catatan v0.2.1](https://github.com/ptkrisnaanggara/TermiRustin/releases/tag/v0.2.1): ada langkah
-untuk password yang mungkin tersimpan di riwayat perintah.
+Sebagian besar fitur baru diatur lewat CLI; koneksi yang diatur di sana dipakai juga oleh aplikasi desktop.
 
-**Keamanan**
+**Baru**
 
-- Enter pada tombol Cancel di dialog host key tidak lagi mempercayai server itu.
-- `sz` dari server baru menerima file setelah Anda menyetujuinya.
-- Perintah agen AI tidak lagi diketik ke program yang masih berjalan di tab.
+- **Port forwarding**: `tunnel` dengan `-L`, `-R`, dan `-D` (SOCKS5). Aturan bisa disimpan per koneksi
+  dan tersambung lagi sendiri; di workspace dengan `Alt+u`.
+- **Banyak server sekaligus**: `run --group prod -- uptime`.
+- **Peringatan** saat CPU, memori, atau disk terlalu penuh: `alert set` dan `alert watch`.
+- **Simpan password** bila Anda memintanya (`password NAMA on`), di Keychain, Credential Manager, atau
+  Secret Service. Mati secara default.
+- **Cek versi baru**: `update`, hanya saat dijalankan.
 
-**Koneksi dan agen**
+**Agen AI**
 
-- Perintah yang melewati batas waktu atau dibatalkan juga dihentikan di server.
-- Mengganti nama koneksi ikut memperbarui jump host, riwayat, hasil netcheck, dan tab terbuka.
-- Agent Bridge melayani beberapa panggilan sekaligus dan bisa dibatalkan.
-- Perintah agen berjalan di shell `fish`.
-- Disconnect selalu mengakhiri terminalnya; reconnect yang gagal tidak menghilangkan tab.
+- Tingkat akses per koneksi: `agent access NAMA full|ask|read-only`. Dengan `ask`, perintah yang tampak
+  merusak menunggu persetujuan Anda di aplikasi desktop atau workspace. Ini mencegah kecelakaan, bukan sandbox.
+  Default-nya tetap `full`.
 
-**Data**
+**File**
 
-- Editor file mempertahankan baris CRLF, dan menyimpan salinan bila koneksi putus saat menulis.
-- Aplikasi desktop bertanya sebelum ditutup saat terminal aktif, dan menyelesaikan rekaman.
-- Saran AI beberapa baris disisipkan apa adanya, tidak digabung dengan `&&`.
+- Transfer yang terputus dilanjutkan dari tempat berhentinya.
+- `sftp` mendapat `mv`, `chmod`, `rm`, dan `mkdir`; file browser workspace bisa mengganti nama dan izin.
 
-**Perubahan perilaku**
+**Workspace dan koneksi**
 
-- Trafik bridge, kontainer, dan VPN tidak lagi dihitung ganda: angka monitor dan kuota bisa turun.
+- Dua tab berdampingan (`Alt+v`), cari teks di tab (`Alt+/`), dan tab terakhir dibuka lagi
+  (`ws --new` untuk mulai kosong).
+- Tab yang koneksinya putus mencoba menyambung lagi sendiri.
+- Impor `~/.ssh/config` mengikuti `Include`.
+- Output `exec` tampil begitu diterima.
 
 ## Unduh
 

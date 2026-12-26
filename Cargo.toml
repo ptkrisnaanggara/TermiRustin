@@ -7,7 +7,7 @@ members = ["crates/termirustin-core", "crates/termirustin", "crates/termirustin-
 default-members = ["crates/termirustin-core", "crates/termirustin"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 authors = ["Krisna Anggara (ptkrisnaanggara)"]
 license = "MIT OR Apache-2.0"
