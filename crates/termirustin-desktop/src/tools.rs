@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::{
     Connection, agents, ai, audit, authlog, crypto, docker, keys, monitor, netcheck, paths,
-    recording, sftp, sshconfig, sync, traffic,
+    recording, secrets, sftp, sshconfig, sync, traffic,
 };
 
 use crate::term::{AppState, R, err, find, load_store, session};
@@ -81,12 +81,15 @@ fn blank(s: Option<String>) -> Option<String> {
 /// Add a connection, or update `original` (which may be renamed).
 #[tauri::command]
 pub async fn save_connection(
+    app: AppHandle,
     state: State<'_, AppState>,
     form: ConnForm,
     original: Option<String>,
 ) -> R<()> {
     let name = form.name.trim().to_string();
-    store_connection(form, original.as_deref())?;
+    if let Some(before) = store_connection(form, original.as_deref())? {
+        forget_password(&app, before);
+    }
     if let Some(old) = original.filter(|old| *old != name) {
         // The rest is kept under the connection's name.
         let _ = History::rename(&old, &name);
@@ -96,12 +99,14 @@ pub async fn save_connection(
     Ok(())
 }
 
-fn store_connection(form: ConnForm, original: Option<&str>) -> R<()> {
+/// Returns the connection as it was before, if it existed.
+fn store_connection(form: ConnForm, original: Option<&str>) -> R<Option<Connection>> {
     let name = form.name.trim().to_string();
     if name.is_empty() || name.contains(char::is_whitespace) {
         return Err("the name must be one word, like web-1".into());
     }
     let mut store = load_store()?;
+    let mut before = None;
     let mut conn = Connection::parse_destination(
         form.destination.trim(),
         &termirustin_core::profile::default_user(),
@@ -137,7 +142,7 @@ fn store_connection(form: ConnForm, original: Option<&str>) -> R<()> {
             conn.save_password = existing.save_password;
             conn.traffic_quota = existing.traffic_quota;
             conn.netcheck = existing.netcheck;
-            store.remove(old);
+            before = store.remove(old);
             store.upsert(conn);
             if old != name {
                 store.rename_jumps(old, &name);
@@ -145,16 +150,38 @@ fn store_connection(form: ConnForm, original: Option<&str>) -> R<()> {
         }
         None => store.add(conn).map_err(err)?,
     }
-    store.save().map_err(err)
+    store.save().map_err(err)?;
+    Ok(before)
+}
+
+/// Delete the saved password of a connection that was changed or deleted,
+/// unless one that is still there logs in with it. The system's password
+/// store may ask the user something, so nothing waits for it.
+fn forget_password(app: &AppHandle, old: Connection) {
+    if !old.save_password {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let done = load_store().and_then(|store| secrets::forget(&old, &store).map_err(err));
+        if let Err(e) = done {
+            let _ = app.emit(
+                "notice",
+                format!("The saved password could not be deleted: {e}"),
+            );
+        }
+    });
 }
 
 #[tauri::command]
-pub fn delete_connection(name: String) -> R<()> {
+pub fn delete_connection(app: AppHandle, name: String) -> R<()> {
     let mut store = load_store()?;
-    store
+    let old = store
         .remove(&name)
         .ok_or_else(|| format!("no saved connection named '{name}'"))?;
-    store.save().map_err(err)
+    store.save().map_err(err)?;
+    forget_password(&app, old);
+    Ok(())
 }
 
 #[tauri::command]

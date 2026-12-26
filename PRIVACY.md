@@ -1,7 +1,7 @@
 # Privacy
 
 TermiRustin — © 2026 Krisna Anggara ([@ptkrisnaanggara](https://github.com/ptkrisnaanggara)).
-Last updated: 20 December 2026.
+Last updated: 26 December 2026.
 
 **Short version:** TermiRustin has no account, no telemetry, no analytics and no server of its
 own. Everything stays on your computer unless you use a feature that, by its nature, talks to
@@ -16,9 +16,17 @@ on macOS, `%APPDATA%\termirustin\termirustin` on Windows; or `$TERMIRUSTIN_HOME`
 - connection profiles, groups, favourites, snippets and command history;
 - Agent Bridge approvals and its activity log;
 - session recordings (encrypted when a recording vault is set up);
-- network-check results (kept for 7 days).
+- network-check results (kept for 7 days);
+- which workspace tabs were open last, to reopen them.
 
-**Passwords and 2FA codes are never stored.** SSH private keys stay in `~/.ssh` (or wherever
+**Login passwords are not stored unless you ask for it**, per connection
+(`termirustin password NAME on`). They are then kept in your operating system's password store
+(Keychain on macOS, Credential Manager on Windows, the Secret Service on Linux), never in
+TermiRustin's own files and never in a sync file. The Agent Bridge does not use them.
+`termirustin password NAME off`, or deleting the connection, deletes the password, unless another
+connection with the same login still keeps it.
+
+**2FA codes and key passphrases are never stored.** SSH private keys stay in `~/.ssh` (or wherever
 you keep them), and host keys you accept are added to `~/.ssh/known_hosts`, as with OpenSSH.
 TermiRustin stores no AI credentials. Signing in to an AI provider runs that provider's own
 tool (`claude auth login`, `codex login` or `ant auth login`), which keeps its credentials where
@@ -34,13 +42,15 @@ Only when you use the feature:
 | AI assistant | the provider you signed in to (Anthropic through Claude Code or the Claude API, or OpenAI through Codex), under that provider's terms | your request and, for explanations, the visible terminal content |
 | Network check | from your servers to the target you choose (default `1.1.1.1`) | ping and small test transfers |
 | Sync | the folder you pick (e.g. Dropbox, iCloud Drive, Syncthing) | one file **encrypted with your passphrase** |
+| `termirustin update`, only when you run it | GitHub (`api.github.com`) | a request for the latest release, which shows GitHub your IP address and the name "TermiRustin" |
 | Links in the About page | your web browser | — |
 
 No usage data, crash reports or identifiers are sent to the author or to anyone else.
 
 ## Your control
 
-Delete the data folders above to remove everything TermiRustin stored. Recordings can be
+Delete the data folders above to remove everything TermiRustin stored in files. Turn off saved
+passwords first (`termirustin password NAME off`): they are in your system's password store. Recordings can be
 deleted individually; Agent Bridge approvals can be revoked at any time.
 
 Questions: <https://github.com/ptkrisnaanggara/TermiRustin/issues>.

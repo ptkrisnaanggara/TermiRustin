@@ -25,15 +25,19 @@ dan open source.
 | Workspace (tab) | `ws [NAMA...]` | Beberapa shell dalam tab di satu jendela, dengan emulator terminal, scrollback, riwayat, snippet, AI, file browser, monitor, dan rekaman per tab. Lihat [Workspace](#workspace) |
 | File browser dua panel | `Alt+f` di workspace | Komputer ini di kiri, server di kanan: salin file **atau seluruh folder** dua arah dengan progres, edit file remote, buat/hapus folder |
 | Transfer `rz`/`sz` | ketik `rz` atau `sz FILE` di tab (workspace dan aplikasi desktop) | ZMODEM lewat lrzsz lokal: unduhan masuk ke folder Downloads setelah Anda menyetujuinya, unggahan memilih file lokal |
-| Profil | `add`, `ls`, `rm`, `fav` | Disimpan di `connections.toml`. **Tidak pernah menyimpan password** |
-| Impor | `import` | Dari `~/.ssh/config` (Host, HostName, User, Port, IdentityFile, ProxyJump) |
+| Profil | `add`, `ls`, `rm`, `fav` | Disimpan di `connections.toml`. Password tidak pernah ditulis ke file ini |
+| Simpan password | `password NAMA on/off`, `add ... --save-password` | Mati secara default. Password disimpan di penyimpanan password sistem (Keychain, Credential Manager, Secret Service) setelah login berikutnya berhasil |
+| Impor | `import` | Dari `~/.ssh/config` (Host, HostName, User, Port, IdentityFile, ProxyJump), termasuk file dari `Include` |
 | Terminal | `connect NAMA [--record]` | Shell interaktif dengan PTY, ikut resize, exit code diteruskan |
-| Perintah sekali jalan | `exec NAMA -- cmd` | stdout/stderr/exit code seperti `ssh host cmd` |
+| Perintah sekali jalan | `exec NAMA -- cmd` | stdout/stderr/exit code seperti `ssh host cmd`; output tampil begitu diterima |
+| Banyak server sekaligus | `run --group prod -- uptime` | Pilih server dengan `--group`, `--tag`, `--host`, atau `--all`; `--parallel`, `--timeout`, `--json`. Perintah yang tampak merusak ditanyakan dulu |
+| Port forwarding | `tunnel open NAMA -L 8080:localhost:80`, `tunnel add/list/remove` | `-L`, `-R`, dan `-D` (SOCKS5) seperti `ssh`. Aturan bisa disimpan per koneksi; tersambung lagi sendiri bila koneksi putus. Lihat [Port forwarding](#port-forwarding) |
 | Jump host | `add ... -J bastion` | ProxyJump bertingkat lewat `direct-tcpip` |
 | Monitoring | `monitor NAMA [--json]` | CPU, memori, swap, disk, load, uptime, RX/TX per detik + grafik. Di dalam container (cgroup v2), CPU dan memori memakai batas container itu sendiri |
+| Peringatan | `alert set NAMA --cpu 90 --memory 90 --disk 85`, `alert watch` | Memberi tahu saat CPU, memori, atau disk terlalu penuh, dan saat pulih. Lihat [Peringatan server](#peringatan-server) |
 | Audit keamanan | `audit NAMA` | Membaca log auth SSH (read-only); menandai IP brute-force dan **login berhasil setelah banyak gagal** |
 | Docker | `docker NAMA ps/stats/logs/start/stop/restart`, `docker NAMA compose ls/start/stop/restart` | Nama divalidasi, tidak bisa disisipi perintah shell |
-| SFTP | `sftp NAMA ls/get/put` | Dengan progres |
+| SFTP | `sftp NAMA ls/get/put/mv/chmod/rm/mkdir` | Dengan progres. `get`/`put` yang terputus dilanjutkan dengan perintah yang sama; `mv` tidak pernah menimpa; `rm -r` bertanya dulu |
 | SSH key | `key gen`, `key install NAMA` | Ed25519; `install` memindahkan login password ke key dalam satu langkah, lalu menguji key-nya |
 | Snippet | `snip add/ls/rm/run` | Perintah tersimpan dengan `{{placeholder}}` |
 | Riwayat perintah | `history NAMA [cari]` | Dari `exec`, `snip run`, dan yang diketik di shell interaktif (baris yang diedit dengan panah/Tab diabaikan; baris berawalan spasi tidak dicatat; yang tidak ditampilkan server saat diketik, seperti password `sudo`, tidak pernah dicatat) |
@@ -43,9 +47,10 @@ dan open source.
 | Rekaman sesi | `connect --record`, `rec list/play/search/export` | Format asciicast v2 (bisa diputar `asciinema`). Setelah `rec vault init`, rekaman dienkripsi (`.tcast`) |
 | Sinkronisasi terenkripsi | `sync export FOLDER`, `sync import FOLDER [--dry-run]` | Koneksi, snippet, dan private key dalam satu file terenkripsi di folder bersama (Dropbox, iCloud Drive, Syncthing, …) |
 | AI (akun Anda) | `ai providers/login/logout/use`, `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
+| Versi baru | `update` | Menanyakan rilis terbaru ke GitHub, hanya saat dijalankan; tidak memasang apa pun |
 | Tentang | `about [terms\|privacy\|mit\|apache\|third-party]` | Versi, author, lisensi, ringkasan syarat penggunaan dan privasi, atau teks lengkapnya |
 | Skill agen | `agent skill list/install/remove/license` | Pasang skill [security-audit](https://github.com/cloudflare/security-audit-skill) dari Cloudflare (MIT, ikut dalam aplikasi) ke Claude Code, Codex, OpenCode, GitHub Copilot, Antigravity, Pi |
-| Agent Bridge | `agent serve/allow/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain. Saat workspace terbuka, perintah agen berjalan di tab yang terlihat dan berlabel nama agen |
+| Agent Bridge | `agent serve/allow/access/revoke/status/log` | Server MCP untuk Claude Code, Codex, dan klien MCP lain. Saat workspace terbuka, perintah agen berjalan di tab yang terlihat dan berlabel nama agen |
 
 ## Instalasi
 
@@ -121,7 +126,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   (tab berikutnya, atau tab baru ke server yang sama). Klik panel untuk memindah fokus.
 - **`rz`/`sz` di tab terminal**: `sz FILE` di server menyimpan file ke folder Downloads (aplikasi bertanya dulu); `rz` membuka
   dialog pilih file. Progres tampil di atas terminal, dengan tombol Cancel.
-- **Prompt aman**: password dan kode 2FA ditanyakan di dialog dan tidak disimpan; host key yang belum
+- **Prompt aman**: password dan kode 2FA ditanyakan di dialog. Password hanya disimpan bila Anda memintanya
+  untuk koneksi itu (`termirustin password NAMA on`); host key yang belum
   dikenal ditampilkan dengan fingerprint dan harus dikonfirmasi.
 - **Files**: dua panel (komputer ini ↔ server) dengan kolom izin, daftar transfer, *drag & drop* untuk
   upload, buat folder, hapus, dan edit file teks remote langsung di aplikasi. Folder disalin beserta
@@ -134,7 +140,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   salin public key, pasang ke server, dan buat key baru.
 - **AI Agents**: kartu **AI providers** untuk sign in ke Claude Code, Codex, atau Claude API dan
   memilih yang dipakai asisten. Setujui/cabut agen, lihat log aktivitas. Selama aplikasi terbuka, perintah dari agen
-  (misalnya Claude Code lewat `termirustin agent serve`) berjalan di tab berlabel nama agen.
+  (misalnya Claude Code lewat `termirustin agent serve`) berjalan di tab berlabel nama agen. Pada koneksi
+  dengan akses `ask`, perintah yang tampak merusak menunggu persetujuan Anda di dialog.
   Kartu **Skills** memasang atau menghapus skill security-audit dari Cloudflare untuk tiap agen
   coding yang terdeteksi di komputer Anda.
 - **Sync**: ekspor/impor bundel terenkripsi ke folder yang disinkronkan antar perangkat.
@@ -145,13 +152,17 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
 ## Workspace (terminal)
 
 `termirustin ws web db` (atau Enter di pengelola koneksi) membuka tab untuk setiap koneksi.
-Tab pada koneksi yang sama memakai satu koneksi SSH bersama. Pintasan memakai Alt, jadi semua
+Tab pada koneksi yang sama memakai satu koneksi SSH bersama. Tanpa nama, `termirustin ws` membuka lagi
+tab terakhir (`--new` untuk mulai kosong). Pintasan memakai Alt, jadi semua
 tombol Ctrl tetap sampai ke shell:
 
 | Tombol | Fungsi |
 |---|---|
 | `Alt+1..9`, `Alt+n` / `Alt+p` | pindah tab |
 | `Alt+t` / `Alt+d` / `Alt+w` | tab baru / duplikat / tutup |
+| `Alt+v` / `Alt+o` | dua tab berdampingan / pindah ke tab sebelahnya |
+| `Alt+/` | cari teks di tab ini |
+| `Alt+u` | tunnel: nyalakan/matikan port forwarding |
 | `Alt+j` | riwayat perintah (disisipkan, tidak langsung dijalankan) |
 | `Alt+s` | snippet; `{{placeholder}}` ditanyakan satu per satu |
 | `Alt+k` | AI: tulis kebutuhan dalam bahasa biasa, perintahnya disisipkan di prompt (tidak dijalankan; perintah berbahaya diberi peringatan merah) |
@@ -173,6 +184,30 @@ klik kanan tetap menempelkan teks yang disalin.
 Shell yang berakhir tetap terlihat: Enter menyambung ulang. `rz`/`sz` butuh lrzsz terpasang di
 komputer ini dan di server.
 
+## Port forwarding
+
+```bash
+termirustin tunnel open web -L 8080:localhost:80    # port 8080 di sini → port 80 di server
+termirustin tunnel open web -R 9000:localhost:3000  # port 9000 di server → port 3000 di sini
+termirustin tunnel open web -D 1080                 # proxy SOCKS5 di sini
+termirustin tunnel add web -L 5432:db.internal:5432 # simpan aturan untuk koneksi ini
+termirustin tunnel open web                         # jalankan aturan yang tersimpan
+```
+
+Tunnel berjalan sampai `Ctrl+C`; di workspace, nyalakan dan matikan dengan `Alt+u`. Aturan yang menerima
+koneksi dari komputer lain diberi peringatan.
+
+## Peringatan server
+
+```bash
+termirustin alert set web --cpu 90 --memory 90 --disk 85   # 0: tidak dipantau
+termirustin alert watch --every 60 --exec 'notify-send "$TERMIRUSTIN_SERVER" "$TERMIRUSTIN_ALERT"'
+```
+
+`alert watch` berjalan terus dan memeriksa setiap koneksi yang punya batas, tanpa pernah menampilkan
+prompt: login sekali dulu, dengan key atau password yang disimpan. Kalau login ditolak, server itu
+tidak dicoba lagi. `--exec` menjalankan perintah di komputer ini untuk tiap pesan.
+
 ## Pengecekan jaringan terjadwal
 
 `net watch` berjalan terus dan memeriksa setiap koneksi yang di-`net enable`. Mode ini tidak pernah
@@ -191,7 +226,10 @@ sudah ada di `known_hosts`. Jalankan sebagai service, atau panggil `net run` dar
   (Unix: `SSH_AUTH_SOCK`; Windows: OpenSSH agent pipe atau Pageant). Tanpa key di profil: ssh-agent →
   `~/.ssh/id_ed25519|id_ecdsa|id_rsa`. Setelah itu password → keyboard-interactive (OTP/2FA).
   Login dua faktor (mis. key + kode) didukung.
-  Password dan passphrase hanya ditanyakan saat dibutuhkan, tidak pernah disimpan.
+  Password dan passphrase hanya ditanyakan saat dibutuhkan. Passphrase dan kode 2FA tidak pernah disimpan.
+- **Password tersimpan** hanya untuk koneksi yang Anda minta (`password NAMA on`), di penyimpanan
+  password sistem operasi. Entrinya terikat ke `user@host:port`, jadi tidak pernah dikirim ke server lain
+  bila profilnya diubah. Password tidak ikut sinkronisasi dan tidak dipakai Agent Bridge.
 - **Rekaman sesi** bisa berisi data sensitif; file dibuat dengan izin `0600`. Dengan vault
   (`rec vault init`), rekaman ditulis terenkripsi: setiap rekaman memakai kunci X25519 sementara
   terhadap public key vault, lalu tiap baris dienkripsi XChaCha20-Poly1305 dan diberi nomor urut.
@@ -243,6 +281,7 @@ termirustin agent approve claude-code   # izin per agen (nama dari clientInfo MC
 claude mcp add termirustin -- termirustin agent serve
 # atau tanpa run_command:
 claude mcp add termirustin -- termirustin agent serve --read-only
+termirustin agent access web ask     # perintah yang tampak merusak menunggu persetujuan Anda
 termirustin agent log -f             # pantau apa yang dilakukan agen
 termirustin agent revoke web         # cabut izin, berlaku pada panggilan berikutnya
 ```
@@ -272,6 +311,11 @@ Aturannya:
   muncul di `agent status` sebagai "waiting". Nama itu dilaporkan oleh agennya sendiri, jadi ini
   pengaman dari kejutan, bukan autentikasi.
 - Agen hanya melihat koneksi yang Anda izinkan, dan izin dicek ulang di setiap panggilan.
+- **Tingkat akses per koneksi** (`agent access NAMA full|ask|read-only`), default-nya `full`. Dengan `ask`,
+  perintah yang tampak merusak (misalnya `rm`, `systemctl stop`, `curl … | sh`) baru berjalan setelah Anda
+  setujui di aplikasi desktop atau workspace; kalau keduanya tidak terbuka, perintah itu ditolak.
+  `read-only` mematikan `run_command` untuk koneksi itu. Pengenalannya memakai daftar perintah umum untuk
+  mencegah kecelakaan, bukan sandbox: skrip atau teks yang di-encode bisa lolos.
 - Password dan private key tidak pernah sampai ke agen. Bridge hanya login lewat ssh-agent atau
   key tanpa passphrase, dan tidak pernah menampilkan prompt.
 - Hanya host yang sudah ada di `known_hosts` yang diterima.
@@ -291,7 +335,8 @@ Aturannya:
 crates/
   termirustin-core/   library tanpa UI: profil, ssh_config, SSH/SFTP (russh), monitor,
                       audit log, docker, key, rekaman, AI, log audit agen, snippet,
-                      cek jaringan, kuota, enkripsi (crypto), sinkronisasi
+                      cek jaringan, kuota, enkripsi (crypto), sinkronisasi, port forwarding,
+                      peringatan, izin agen, password tersimpan
   termirustin/        CLI, TUI (ratatui), workspace bertab (vt100), file browser,
                       rz/sz, Agent Bridge (MCP stdio) + link ke workspace
   termirustin-desktop/ aplikasi desktop Tauri 2: backend Rust (src/) di atas core,
@@ -334,8 +379,8 @@ dirilis dengan lisensi [MIT](LICENSE-MIT) atau [Apache 2.0](LICENSE-APACHE), sil
 
 - [Syarat penggunaan](TERMS.md): disediakan apa adanya tanpa garansi; pakai hanya untuk server, akun,
   dan key yang memang Anda miliki atau diizinkan; fitur AI memakai akses Claude API Anda sendiri.
-- [Privasi](PRIVACY.md): tanpa akun dan tanpa telemetri. Data tersimpan di komputer Anda; password dan
-  kode 2FA tidak pernah disimpan.
+- [Privasi](PRIVACY.md): tanpa akun dan tanpa telemetri. Data tersimpan di komputer Anda; password
+  hanya disimpan bila Anda memintanya, di penyimpanan password sistem; kode 2FA tidak pernah.
 - [Komponen pihak ketiga](THIRD_PARTY_LICENSES.md): daftar library open source beserta lisensinya
   (dibuat ulang dengan `python3 scripts/third_party.py` setiap kali dependensi berubah).
 

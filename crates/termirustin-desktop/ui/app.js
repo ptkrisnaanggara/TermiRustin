@@ -342,7 +342,7 @@ listen("prompt", (ev) => {
     modal({
       title: kind === "secret" ? "Password required" : "Server question",
       body: h("div", {}, h("div", { class: "sub" }, message), input,
-        kind === "secret" ? h("div", { class: "hint", style: "margin-top:6px" }, "Used for this login only; never saved.") : null),
+        kind === "secret" ? h("div", { class: "hint", style: "margin-top:6px" }, "Not saved, unless you turned that on for this connection.") : null),
       buttons: [
         { label: "Cancel", action: () => answer(null) },
         { label: "Continue", class: "primary", action: () => answer(input.value) },
@@ -930,7 +930,7 @@ function editConnection(c) {
       row("Tags", fields.tags),
       row("Notes", fields.notes),
       row("Traffic quota", h("div", { class: "row nowrap" }, fields.quota, h("span", { class: "hint" }, "reset day"), fields.reset)),
-      h("div", { class: "hint full" }, "Passwords are never saved: you are asked when connecting. Unknown host keys are shown for you to confirm.")),
+      h("div", { class: "hint full" }, "Passwords are asked for when connecting, and not saved unless you turn that on: termirustin password NAME on. Unknown host keys are shown for you to confirm.")),
     buttons: [
       { label: "Cancel" },
       { label: c ? "Save" : "Add", class: "primary", action: async () => {
@@ -2463,7 +2463,7 @@ sections.about = {
         h("div", { class: "card-head" }, icon("cloud"), h("h2", {}, "Privacy")),
         h("div", { class: "about-points" },
           bullet("x", "No account, no telemetry", "Nothing about you or your usage is sent to the author or to anyone else."),
-          bullet("folder", "Your data stays on this computer", "Connections, snippets, history, recordings and logs are stored locally. Passwords and 2FA codes are never stored."),
+          bullet("folder", "Your data stays on this computer", "Connections, snippets, history, recordings and logs are stored locally. A password is stored only if you ask for it, in your system's password store; 2FA codes never."),
           bullet("link", "Only what you use leaves it", "SSH traffic goes to your servers, AI requests to Anthropic, and Sync writes one file encrypted with your passphrase.")),
         h("div", { class: "row-btns" }, h("button", { onclick: () => showDoc("privacy") }, "Read the privacy notice"))),
       h("div", { class: "card" },
