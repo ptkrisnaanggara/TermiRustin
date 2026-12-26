@@ -414,6 +414,8 @@ pub fn strip_ansi(s: &str) -> String {
                     }
                 }
             }
+            // Others, like ESC ( B: intermediates, then one final byte.
+            Some(' '..='/') => while chars.next().is_some_and(|c| (' '..='/').contains(&c)) {},
             _ => {}
         }
     }
@@ -521,6 +523,7 @@ mod tests {
 
     #[test]
     fn ansi() {
+        assert_eq!(strip_ansi("\x1b[30m\x1b(B\x1b[mok"), "ok");
         assert_eq!(strip_ansi("\x1b]0;title\x07a\x1b[1;31mb\x1b[0m"), "ab");
     }
 }
