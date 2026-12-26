@@ -9,7 +9,9 @@
 //! * Every call, allowed or refused, is appended to the audit log
 //!   (`termirustin agent log`).
 //! * Each agent must be approved by name (`termirustin agent approve NAME`).
-//! * `--read-only` removes the `run_command` tool.
+//! * `--read-only` removes the `run_command` tool; `termirustin agent access`
+//!   does that for one connection, or makes destructive commands wait until
+//!   the user approves them in the app or the workspace.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
+use termirustin_core::access::{self, AgentAccess};
 use termirustin_core::ssh::{ConnectOptions, NoPrompt};
 use termirustin_core::{
     HostKeyPolicy, SshSession, Store, agents, audit, authlog, docker, monitor, paths, sftp,
@@ -26,6 +29,8 @@ use tokio::sync::{mpsc, oneshot};
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_OUTPUT: usize = 100 * 1024;
+/// How long the user has to answer, on top of the command's own time limit.
+const APPROVAL_TIME: Duration = Duration::from_secs(300);
 
 /// One connection's session, once it is open.
 type Slot = tokio::sync::Mutex<Option<Arc<SshSession>>>;
@@ -323,7 +328,7 @@ impl Bridge {
                     .search("")
                     .into_iter()
                     .filter(|c| c.agent_allowed)
-                    .map(|c| json!({ "name": c.name, "destination": c.destination(), "group": c.group, "tags": c.tags, "notes": c.notes }))
+                    .map(|c| json!({ "name": c.name, "destination": c.destination(), "group": c.group, "access": c.agent_access, "tags": c.tags, "notes": c.notes }))
                     .collect();
                 Ok(serde_json::to_string_pretty(&list)?)
             }
@@ -335,21 +340,31 @@ impl Bridge {
                     .unwrap_or(60)
                     .clamp(1, 3600);
                 let connection = allowed_connection(str_arg(args, "connection")?)?;
+                if connection.agent_access == AgentAccess::ReadOnly {
+                    bail!(
+                        "agents may only read on '{}': commands are off. Use the other tools.",
+                        connection.name
+                    );
+                }
+                let ask = access::needs_approval(&connection, command);
                 if self.use_workspace {
-                    let req = crate::agent_link::WireRequest {
+                    let mut req = crate::agent_link::WireRequest {
                         agent: self.agent(),
                         connection: connection.name.clone(),
                         command: command.to_string(),
+                        ask_command: None,
                     };
+                    let mut wait = Duration::from_secs(timeout);
+                    if ask.is_some() {
+                        req.ask_command = Some(std::mem::take(&mut req.command));
+                        wait += APPROVAL_TIME;
+                    }
                     let turn = {
                         let mut turns = self.turns.lock().unwrap();
                         turns.entry(connection.name.clone()).or_default().clone()
                     };
                     let _turn = turn.lock().await;
-                    if let Some(reply) =
-                        crate::agent_link::run_in_workspace(&req, Duration::from_secs(timeout))
-                            .await?
-                    {
+                    if let Some(reply) = crate::agent_link::run_in_workspace(&req, wait).await? {
                         if let Some(err) = reply.error {
                             bail!(err);
                         }
@@ -360,6 +375,11 @@ impl Bridge {
                             truncate(&reply.output)
                         ));
                     }
+                }
+                if let Some(why) = ask {
+                    bail!(
+                        "this command {why} and needs the user's approval, but neither the TermiRustin app nor its workspace is open to ask in. Ask the user to open one, then try again."
+                    );
                 }
                 let s = self.session(args).await?;
                 let out = s
@@ -384,7 +404,7 @@ impl Bridge {
                     "hostname": m.hostname, "cpus": m.cpus, "cpu_percent": round1(m.cpu_percent),
                     "memory": { "used_bytes": m.mem_used_kb * 1024, "total_bytes": m.mem_total_kb * 1024, "percent": round1(m.mem_percent) },
                     "swap_percent": round1(m.swap_percent),
-                    "disk_root": { "used_bytes": m.disk_used_kb * 1024, "total_bytes": m.disk_total_kb * 1024, "percent": round1(m.disk_percent) },
+                    "disks": m.disks, "disk_root": { "used_bytes": m.disk_used_kb * 1024, "total_bytes": m.disk_total_kb * 1024, "percent": round1(m.disk_percent) },
                     "load": m.load, "uptime_seconds": m.uptime_secs as u64,
                     "network": { "rx_bytes_per_sec": m.rx_bytes_per_sec as u64, "tx_bytes_per_sec": m.tx_bytes_per_sec as u64 }
                 }))?)

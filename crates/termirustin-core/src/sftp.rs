@@ -1,11 +1,13 @@
 //! SFTP helpers on top of `russh-sftp`.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
@@ -194,8 +196,7 @@ async fn put(sftp: &SftpSession, remote: &str, data: &[u8], mode: Option<u32>) -
     Ok(())
 }
 
-/// The name a new file or folder has while it is being copied, so that an
-/// interrupted copy never looks like a finished one.
+/// A random name next to a file, for copies that are never continued.
 fn part_suffix() -> String {
     format!(
         ".part-{}",
@@ -203,54 +204,139 @@ fn part_suffix() -> String {
     )
 }
 
-fn local_part(target: &Path) -> std::path::PathBuf {
+/// The name a new file or folder has while it is being copied, so that an
+/// interrupted copy never looks like a finished one. It depends on what is
+/// copied: the same copy started again finds it and goes on from there, a
+/// file that changed in between does not.
+fn resume_suffix(source: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(source.join("\0"));
+    format!(".part-{}", crate::crypto::to_hex(&digest[..8]))
+}
+
+fn local_part(target: &Path, suffix: &str) -> PathBuf {
     let mut p = target.as_os_str().to_owned();
-    p.push(part_suffix());
+    p.push(suffix);
     p.into()
 }
 
-/// Copy a remote file to a local path. Returns the number of bytes copied.
-/// A new file gets its name only once it is complete.
+/// Copies being made by this program, so that the same one is not made twice
+/// at once into the same partial file.
+static BUSY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+struct Claim(String);
+
+impl Claim {
+    fn new(part: &str) -> Result<Self> {
+        if !BUSY.lock().unwrap().insert(part.to_string()) {
+            anyhow::bail!("this copy is already running");
+        }
+        Ok(Self(part.to_string()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        BUSY.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// How much of a partial file is copied again: what was written last may not
+/// have arrived when the connection broke.
+const REWIND: u64 = 1024 * 1024;
+
+/// Where to go on in a partial file of `have` bytes.
+fn resume_at(have: Option<u64>, total: u64) -> u64 {
+    match have {
+        Some(n) if n <= total => n.saturating_sub(REWIND),
+        _ => 0,
+    }
+}
+
+/// What a file was when a copy of it started: size and time of change.
+type Version = (u64, Option<u32>);
+
+fn local_version(path: &Path) -> Result<Version> {
+    let meta = std::fs::metadata(path).with_context(|| format!("opening {}", path.display()))?;
+    let time = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    Ok((meta.len(), time.map(|d| d.as_secs() as u32)))
+}
+
+async fn remote_version(sftp: &SftpSession, path: &str) -> Result<Version> {
+    let meta = sftp
+        .metadata(path)
+        .await
+        .with_context(|| format!("opening {path}"))?;
+    Ok((meta.size.unwrap_or(0), meta.mtime))
+}
+
+fn file_suffix(server: &str, path: &str, (size, time): Version) -> String {
+    match time {
+        Some(t) => resume_suffix(&[server, path, &size.to_string(), &t.to_string()]),
+        // It could change without us noticing: never go on with it.
+        None => part_suffix(),
+    }
+}
+
+/// Copy a remote file to a local path. Returns the size of the file. A new
+/// file gets its name only once it is complete; if that is interrupted, by
+/// an error or by dropping the future, the same call goes on where it
+/// stopped. `server` tells servers apart.
 pub async fn download(
     sftp: &SftpSession,
+    server: &str,
     remote: &str,
     local: &Path,
     progress: impl FnMut(u64),
 ) -> Result<u64> {
     if local.exists() {
-        return fetch(sftp, remote, local, progress).await;
+        return fetch(sftp, remote, local, 0, progress).await;
     }
-    let part = local_part(local);
-    let result = match fetch(sftp, remote, &part, progress).await {
-        Ok(n) => std::fs::rename(&part, local)
-            .map(|()| n)
-            .with_context(|| format!("creating {}", local.display())),
-        Err(e) => Err(e),
-    };
-    if result.is_err() {
+    let version = remote_version(sftp, remote).await?;
+    let part = local_part(local, &file_suffix(server, remote, version));
+    let _claim = Claim::new(&part.to_string_lossy())?;
+    let have = std::fs::metadata(&part).ok().map(|m| m.len());
+    let result = fetch(sftp, remote, &part, resume_at(have, version.0), progress).await;
+    if result.is_err() && std::fs::metadata(&part).is_ok_and(|m| m.len() == 0) {
         let _ = std::fs::remove_file(&part);
     }
-    result
+    let n = result?;
+    std::fs::rename(&part, local).with_context(|| format!("creating {}", local.display()))?;
+    Ok(n)
 }
 
 async fn fetch(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
+    from: u64,
     mut progress: impl FnMut(u64),
 ) -> Result<u64> {
     let mut src = sftp
         .open(remote)
         .await
         .with_context(|| format!("opening {remote}"))?;
-    let mut dst = tokio::fs::File::create(local)
+    let mut dst = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(local)
         .await
         .with_context(|| format!("creating {}", local.display()))?;
-    copy(&mut src, &mut dst, &mut progress).await
+    dst.set_len(from).await?;
+    if from > 0 {
+        src.seek(std::io::SeekFrom::Start(from)).await?;
+        dst.seek(std::io::SeekFrom::Start(from)).await?;
+    }
+    copy(&mut src, &mut dst, from, &mut progress).await
 }
 
-/// Copy a local file to a remote path. Returns the number of bytes copied.
-/// A new file gets its name only once it is complete.
+/// Copy a local file to a remote path. Returns the size of the file. A new
+/// file gets its name only once it is complete, and an interrupted copy is
+/// continued, as in [`download`].
 pub async fn upload(
     sftp: &SftpSession,
     local: &Path,
@@ -258,39 +344,154 @@ pub async fn upload(
     progress: impl FnMut(u64),
 ) -> Result<u64> {
     if !matches!(sftp.try_exists(remote).await, Ok(false)) {
-        return send(sftp, local, remote, progress).await;
+        return send(sftp, local, remote, 0, progress).await;
     }
-    let part = format!("{remote}{}", part_suffix());
-    let result = match send(sftp, local, &part, progress).await {
-        Ok(n) => sftp
-            .rename(part.as_str(), remote)
-            .await
-            .map(|()| n)
-            .with_context(|| format!("creating {remote}")),
-        Err(e) => Err(e),
-    };
-    if result.is_err() {
+    let version = local_version(local)?;
+    let part = format!(
+        "{remote}{}",
+        file_suffix("", &local.to_string_lossy(), version)
+    );
+    // The same path may be copied to several servers at once.
+    let _claim = Claim::new(&format!("{:p} {part}", sftp))?;
+    let have = remote_version(sftp, &part).await.ok().map(|v| v.0);
+    let result = send(sftp, local, &part, resume_at(have, version.0), progress).await;
+    if result.is_err() && remote_version(sftp, &part).await.is_ok_and(|v| v.0 == 0) {
         let _ = sftp.remove_file(part.as_str()).await;
     }
-    result
+    let n = result?;
+    sftp.rename(part.as_str(), remote)
+        .await
+        .with_context(|| format!("creating {remote}"))?;
+    Ok(n)
 }
 
 async fn send(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
+    from: u64,
     mut progress: impl FnMut(u64),
 ) -> Result<u64> {
+    use russh_sftp::protocol::OpenFlags;
     let mut src = tokio::fs::File::open(local)
         .await
         .with_context(|| format!("opening {}", local.display()))?;
+    let mut flags = OpenFlags::CREATE | OpenFlags::WRITE;
+    if from == 0 {
+        flags |= OpenFlags::TRUNCATE;
+    }
     let mut dst = sftp
-        .create(remote)
+        .open_with_flags(remote, flags)
         .await
         .with_context(|| format!("creating {remote}"))?;
-    let n = copy(&mut src, &mut dst, &mut progress).await?;
+    if from > 0 {
+        src.seek(std::io::SeekFrom::Start(from)).await?;
+        dst.seek(std::io::SeekFrom::Start(from)).await?;
+    }
+    let n = copy(&mut src, &mut dst, from, &mut progress).await?;
     dst.shutdown().await?;
     Ok(n)
+}
+
+/// Delete what an interrupted [`download`] or [`download_tree`] left behind.
+pub async fn discard_download(
+    sftp: &SftpSession,
+    server: &str,
+    remote: &str,
+    local: &Path,
+) -> Result<()> {
+    let tree = local_part(local, &resume_suffix(&[server, remote]));
+    if tree.is_dir() {
+        std::fs::remove_dir_all(&tree)?;
+    }
+    let version = remote_version(sftp, remote).await?;
+    let file = local_part(local, &file_suffix(server, remote, version));
+    if file.is_file() {
+        std::fs::remove_file(&file)?;
+    }
+    Ok(())
+}
+
+/// Delete what an interrupted [`upload`] or [`upload_tree`] left behind.
+pub async fn discard_upload(sftp: &SftpSession, local: &Path, remote: &str) -> Result<()> {
+    let path = local.to_string_lossy();
+    let remote = remote.trim_end_matches('/');
+    let suffix = if local.is_dir() {
+        resume_suffix(&["", &path])
+    } else {
+        file_suffix("", &path, local_version(local)?)
+    };
+    let part = format!("{remote}{suffix}");
+    if sftp.try_exists(part.as_str()).await? {
+        remove(sftp, &part).await?;
+    }
+    Ok(())
+}
+
+/// Rename or move a remote file or folder. Nothing is overwritten.
+pub async fn rename(sftp: &SftpSession, from: &str, to: &str) -> Result<()> {
+    if sftp.symlink_metadata(to).await.is_ok() {
+        anyhow::bail!("{to} already exists");
+    }
+    sftp.rename(from, to)
+        .await
+        .with_context(|| format!("renaming {from}"))
+}
+
+/// Set the permission bits of a remote file or folder.
+pub async fn chmod(sftp: &SftpSession, path: &str, mode: u32) -> Result<()> {
+    let mut attributes = russh_sftp::protocol::FileAttributes::empty();
+    attributes.permissions = Some(mode & 0o7777);
+    sftp.set_metadata(path, attributes)
+        .await
+        .with_context(|| format!("changing the permissions of {path}"))
+}
+
+/// `755` or `0644` → permission bits.
+pub fn parse_mode(text: &str) -> Result<u32> {
+    let t = text.trim();
+    if !(3..=4).contains(&t.len()) || !t.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        anyhow::bail!("'{t}' is not a mode like 644 or 0755");
+    }
+    Ok(u32::from_str_radix(t, 8)?)
+}
+
+/// Delete a remote file, link or folder; a folder with everything in it.
+/// Links are deleted, never followed.
+pub async fn remove(sftp: &SftpSession, path: &str) -> Result<()> {
+    let trimmed = path.trim_end_matches('/');
+    if matches!(trimmed.rsplit('/').next(), None | Some("" | "." | "..")) {
+        anyhow::bail!("'{path}' is not deleted");
+    }
+    let meta = sftp
+        .symlink_metadata(trimmed)
+        .await
+        .with_context(|| format!("opening {path}"))?;
+    if meta.is_dir() {
+        remove_tree(sftp, trimmed).await
+    } else {
+        sftp.remove_file(trimmed)
+            .await
+            .with_context(|| format!("deleting {path}"))
+    }
+}
+
+/// The same for this computer.
+pub fn remove_local(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        // On Windows a link to a folder is removed like a folder.
+        std::fs::remove_file(path).or_else(|e| {
+            if cfg!(windows) && meta.is_symlink() {
+                std::fs::remove_dir(path)
+            } else {
+                Err(e)
+            }
+        })
+    }
+    .with_context(|| format!("deleting {}", path.display()))
 }
 
 /// Totals for copying a folder: files and bytes copied, folders created, and
@@ -357,8 +558,8 @@ pub async fn measure_remote(sftp: &SftpSession, root: &str) -> Result<TreeStats>
 
 /// Copy the local folder `local` to the remote path `remote`, which must not
 /// exist yet. `progress` gets the bytes copied so far across all files.
-/// Symlinks and special files are skipped, never followed. If the copy
-/// fails, what was copied so far is removed again.
+/// Symlinks and special files are skipped, never followed. An interrupted copy
+/// is continued by the same call; files that are complete are not sent again.
 pub async fn upload_tree(
     sftp: &SftpSession,
     local: &Path,
@@ -368,19 +569,14 @@ pub async fn upload_tree(
     if sftp.try_exists(remote).await.unwrap_or(false) {
         anyhow::bail!("{remote} already exists on the server; not overwritten");
     }
-    let part = format!("{}{}", remote.trim_end_matches('/'), part_suffix());
-    let result = match send_tree(sftp, local, &part, progress).await {
-        Ok(stats) => sftp
-            .rename(part.as_str(), remote)
-            .await
-            .map(|()| stats)
-            .with_context(|| format!("creating {remote}")),
-        Err(e) => Err(e),
-    };
-    if result.is_err() {
-        let _ = remove_tree(sftp, &part).await;
-    }
-    result
+    let suffix = resume_suffix(&["", &local.to_string_lossy()]);
+    let part = format!("{}{suffix}", remote.trim_end_matches('/'));
+    let _claim = Claim::new(&format!("{:p} {part}", sftp))?;
+    let stats = send_tree(sftp, local, &part, progress).await?;
+    sftp.rename(part.as_str(), remote)
+        .await
+        .with_context(|| format!("creating {remote}"))?;
+    Ok(stats)
 }
 
 /// Delete a remote folder and everything in it. Symlinks are deleted, never
@@ -396,12 +592,16 @@ async fn remove_tree(sftp: &SftpSession, root: &str) -> Result<()> {
             if e.kind == EntryKind::Dir {
                 dirs.push(path);
             } else {
-                sftp.remove_file(path).await?;
+                sftp.remove_file(path.as_str())
+                    .await
+                    .with_context(|| format!("deleting {path}"))?;
             }
         }
     }
     for dir in dirs.into_iter().rev() {
-        sftp.remove_dir(dir).await?;
+        sftp.remove_dir(dir.as_str())
+            .await
+            .with_context(|| format!("deleting {dir}"))?;
     }
     Ok(())
 }
@@ -415,9 +615,13 @@ async fn send_tree(
     let mut stats = TreeStats::default();
     let mut stack = vec![(local.to_path_buf(), remote.to_string())];
     while let Some((src, dst)) = stack.pop() {
-        sftp.create_dir(&dst)
-            .await
-            .with_context(|| format!("creating {dst}"))?;
+        // Left from an earlier try: what is already there.
+        let mut done = Vec::new();
+        if let Err(e) = sftp.create_dir(&dst).await {
+            done = list(sftp, &dst)
+                .await
+                .map_err(|_| anyhow::Error::from(e).context(format!("creating {dst}")))?;
+        }
         stats.dirs += 1;
         let mut entries: Vec<_> = std::fs::read_dir(&src)
             .with_context(|| format!("listing {}", src.display()))?
@@ -425,12 +629,27 @@ async fn send_tree(
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let meta = std::fs::symlink_metadata(e.path())?;
-            let target = join_remote(&dst, &e.file_name().to_string_lossy());
+            let name = e.file_name().to_string_lossy().into_owned();
+            let target = join_remote(&dst, &name);
             if meta.is_dir() {
                 stack.push((e.path(), target));
             } else if meta.is_file() {
                 let base = stats.bytes;
-                stats.bytes += send(sftp, &e.path(), &target, |n| progress(base + n)).await?;
+                let version = local_version(&e.path())?;
+                let there = done.iter().find(|d| d.name == name);
+                if !there.is_some_and(|d| same(version, (d.size, d.modified))) {
+                    stats.bytes +=
+                        send(sftp, &e.path(), &target, 0, |n| progress(base + n)).await?;
+                    // Tells a complete file from a partial or older one.
+                    if let Some(time) = version.1 {
+                        let mut times = russh_sftp::protocol::FileAttributes::empty();
+                        (times.atime, times.mtime) = (Some(time), Some(time));
+                        let _ = sftp.set_metadata(target, times).await;
+                    }
+                } else {
+                    stats.bytes += version.0;
+                    progress(stats.bytes);
+                }
                 stats.files += 1;
             } else {
                 stats.skipped += 1;
@@ -442,10 +661,11 @@ async fn send_tree(
 
 /// Copy the remote folder `remote` to the local path `local`, which must not
 /// exist yet. `progress` gets the bytes copied so far across all files.
-/// Symlinks and special files are skipped, never followed. If the copy
-/// fails, what was copied so far is removed again.
+/// Symlinks and special files are skipped, never followed. An interrupted copy
+/// is continued by the same call; files that are complete are not read again.
 pub async fn download_tree(
     sftp: &SftpSession,
+    server: &str,
     remote: &str,
     local: &Path,
     progress: impl FnMut(u64),
@@ -453,17 +673,16 @@ pub async fn download_tree(
     if local.exists() {
         anyhow::bail!("{} already exists; not overwritten", local.display());
     }
-    let part = local_part(local);
-    let result = match fetch_tree(sftp, remote, &part, progress).await {
-        Ok(stats) => std::fs::rename(&part, local)
-            .map(|()| stats)
-            .with_context(|| format!("creating {}", local.display())),
-        Err(e) => Err(e),
-    };
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&part);
-    }
-    result
+    let part = local_part(local, &resume_suffix(&[server, remote]));
+    let _claim = Claim::new(&part.to_string_lossy())?;
+    let stats = fetch_tree(sftp, remote, &part, progress).await?;
+    std::fs::rename(&part, local).with_context(|| format!("creating {}", local.display()))?;
+    Ok(stats)
+}
+
+/// Whether two files of the same name are the same version.
+fn same(a: Version, b: Version) -> bool {
+    a.1.is_some() && a == b
 }
 
 async fn fetch_tree(
@@ -475,7 +694,9 @@ async fn fetch_tree(
     let mut stats = TreeStats::default();
     let mut stack = vec![(remote.to_string(), local.to_path_buf())];
     while let Some((src, dst)) = stack.pop() {
-        std::fs::create_dir(&dst).with_context(|| format!("creating {}", dst.display()))?;
+        if !dst.is_dir() {
+            std::fs::create_dir(&dst).with_context(|| format!("creating {}", dst.display()))?;
+        }
         stats.dirs += 1;
         for e in list(sftp, &src).await? {
             let from = join_remote(&src, &e.name);
@@ -488,7 +709,22 @@ async fn fetch_tree(
                 EntryKind::Dir => stack.push((from, to)),
                 EntryKind::File => {
                     let base = stats.bytes;
-                    stats.bytes += fetch(sftp, &from, &to, |n| progress(base + n)).await?;
+                    let version = (e.size, e.modified);
+                    if local_version(&to).is_ok_and(|v| same(v, version)) {
+                        stats.bytes += e.size;
+                        progress(stats.bytes);
+                    } else {
+                        stats.bytes += fetch(sftp, &from, &to, 0, |n| progress(base + n)).await?;
+                        // Tells a complete file from a partial or older one.
+                        if let Some(time) = e.modified {
+                            let time =
+                                std::time::UNIX_EPOCH + std::time::Duration::from_secs(time as u64);
+                            let _ = std::fs::File::options()
+                                .write(true)
+                                .open(&to)
+                                .and_then(|f| f.set_modified(time));
+                        }
+                    }
                     stats.files += 1;
                 }
                 _ => stats.skipped += 1,
@@ -517,13 +753,18 @@ pub async fn read_prefix(sftp: &SftpSession, remote: &str, max: usize) -> Result
     Ok((buf, truncated))
 }
 
-async fn copy<R, W>(src: &mut R, dst: &mut W, progress: &mut impl FnMut(u64)) -> Result<u64>
+/// Copy to the end. `total` is what is already there; returns the new total.
+async fn copy<R, W>(
+    src: &mut R,
+    dst: &mut W,
+    mut total: u64,
+    progress: &mut impl FnMut(u64),
+) -> Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
     loop {
         let n = src.read(&mut buf).await?;
         if n == 0 {
@@ -689,7 +930,35 @@ mod tests {
     }
 
     #[test]
+    fn partial_files() {
+        let v = (10, Some(5));
+        assert_eq!(file_suffix("a", "/x", v), file_suffix("a", "/x", v));
+        for other in [
+            file_suffix("b", "/x", v),
+            file_suffix("a", "/y", v),
+            file_suffix("a", "/x", (11, Some(5))),
+            file_suffix("a", "/x", (10, Some(6))),
+        ] {
+            assert_ne!(file_suffix("a", "/x", v), other);
+        }
+        let unknown = (10, None);
+        assert_ne!(
+            file_suffix("a", "/x", unknown),
+            file_suffix("a", "/x", unknown)
+        );
+        assert_eq!(resume_at(None, 100), 0);
+        assert_eq!(resume_at(Some(REWIND + 7), REWIND * 2), 7);
+        assert_eq!(resume_at(Some(REWIND * 3), REWIND * 2), 0, "not this file");
+        let first = Claim::new("test-part").unwrap();
+        assert!(Claim::new("test-part").is_err());
+        drop(first);
+        assert!(Claim::new("test-part").is_ok());
+    }
+
+    #[test]
     fn mode() {
+        assert_eq!(parse_mode("0755").unwrap(), 0o755);
+        assert!(parse_mode("789").is_err() && parse_mode("77777").is_err());
         assert_eq!(super::mode_string(0o755), "rwxr-xr-x");
         assert_eq!(super::mode_string(0o640), "rw-r-----");
     }

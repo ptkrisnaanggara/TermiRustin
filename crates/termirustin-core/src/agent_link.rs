@@ -29,7 +29,12 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 pub struct WireRequest {
     pub agent: String,
     pub connection: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// Instead of `command`, one the user has to approve first. Versions that
+    /// cannot ask do not know this field and refuse the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -58,7 +63,7 @@ impl Request {
     }
 
     /// Nobody waits for the answer any more.
-    fn abandoned(&self) -> bool {
+    pub fn abandoned(&self) -> bool {
         self.reply.is_closed()
     }
 
@@ -327,7 +332,7 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     tx.send(Request {
         agent: wire.agent,
         connection: wire.connection,
-        command: wire.command,
+        command: wire.ask_command.unwrap_or(wire.command),
         reply: reply_tx,
     })
     .map_err(|_| anyhow::anyhow!("workspace closed"))?;
@@ -361,7 +366,7 @@ pub async fn run_in_workspace(req: &WireRequest, timeout: Duration) -> Result<Op
     let mut answer = String::new();
     match tokio::time::timeout(timeout, BufReader::new(read).read_line(&mut answer)).await {
         Err(_) => bail!(
-            "the command is still running in the workspace after {}s; its output is visible there",
+            "the command is still running, or waiting for the user, in the workspace after {}s; its output is visible there",
             timeout.as_secs()
         ),
         Ok(r) => {

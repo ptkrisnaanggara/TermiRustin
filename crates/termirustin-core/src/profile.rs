@@ -1,12 +1,17 @@
 //! Saved connection profiles.
 //!
 //! Profiles never contain passwords or private key material: passwords are
-//! asked for when needed, and keys are referenced by path.
+//! asked for when needed or kept in the system's password store (see
+//! [`crate::secrets`]), and keys are referenced by path.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::access::AgentAccess;
+use crate::alerts::Alerts;
+use crate::forward::Forward;
 
 fn default_port() -> u16 {
     22
@@ -42,6 +47,9 @@ pub struct Connection {
     /// connection. Off unless the user turns it on.
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent_allowed: bool,
+    /// What agents may do here once they are allowed.
+    #[serde(default, skip_serializing_if = "AgentAccess::is_full")]
+    pub agent_access: AgentAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     /// Monthly traffic allowance, if the provider has one.
@@ -50,6 +58,15 @@ pub struct Connection {
     /// Include this server in scheduled network checks.
     #[serde(default, skip_serializing_if = "is_false")]
     pub netcheck: bool,
+    /// Port forwarding rules, started on request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
+    /// When to warn about CPU, memory and disks; None: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<Alerts>,
+    /// Keep the login password in the system's password store.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub save_password: bool,
 }
 
 impl Connection {
@@ -65,9 +82,13 @@ impl Connection {
             favorite: false,
             tags: Vec::new(),
             agent_allowed: false,
+            agent_access: AgentAccess::Full,
             notes: None,
             traffic_quota: None,
             netcheck: false,
+            forwards: Vec::new(),
+            alerts: None,
+            save_password: false,
         }
     }
 

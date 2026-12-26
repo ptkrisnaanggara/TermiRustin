@@ -131,6 +131,10 @@ fn store_connection(form: ConnForm, original: Option<&str>) -> R<()> {
             // Keep settings the form does not show.
             conn.favorite = existing.favorite;
             conn.agent_allowed = existing.agent_allowed;
+            conn.agent_access = existing.agent_access;
+            conn.forwards = existing.forwards;
+            conn.alerts = existing.alerts;
+            conn.save_password = existing.save_password;
             conn.traffic_quota = existing.traffic_quota;
             conn.netcheck = existing.netcheck;
             store.remove(old);
@@ -447,6 +451,7 @@ pub async fn download(
         let size = sftp::measure_remote(&client, &remote).await.map_err(err)?;
         let stats = sftp::download_tree(
             &client,
+            &s.label,
             &remote,
             &target,
             progress(&app, &transfer_id, size.bytes),
@@ -461,6 +466,7 @@ pub async fn download(
     }
     let n = sftp::download(
         &client,
+        &s.label,
         &remote,
         &target,
         progress(&app, &transfer_id, total),

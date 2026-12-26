@@ -1,27 +1,31 @@
 //! TermiRustin — a cross-platform SSH workspace for the terminal.
 
 use termirustin_core::agent_link;
+mod alert;
 mod bridge;
+mod many;
 mod monitor_ui;
 mod prompt;
 mod sftp_ui;
 mod shell;
 mod tui;
+mod tunnel;
 mod workspace;
 use termirustin_core::zmodem;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use termirustin_core::access::AgentAccess;
 use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::ssh::ConnectOptions;
 use termirustin_core::{
     Connection, HostKeyPolicy, SshSession, Store, agents, ai, audit, authlog, crypto, docker, keys,
-    monitor, netcheck, paths, recording, sftp, sshconfig, sync, traffic,
+    monitor, netcheck, paths, recording, secrets, sftp, sshconfig, sync, traffic, update,
 };
 
 use crate::prompt::{TerminalPrompter, confirm};
@@ -61,8 +65,8 @@ Terms of use (summary)
   * The Agent Bridge is off until you approve an agent; its commands are logged.
 
 Privacy (summary)
-  * No account, no telemetry. Data is stored locally; passwords and 2FA codes
-    are never stored.
+  * No account, no telemetry. Data is stored locally. A password is stored only
+    if you ask for it, in your system's password store; 2FA codes never.
 
 \"Claude\" is a trademark of Anthropic, PBC. TermiRustin is independent and not
 affiliated with or endorsed by Anthropic or any other SSH-client vendor.
@@ -80,9 +84,13 @@ enum Cmd {
     /// Open the connection manager (the default when no command is given).
     Ui,
     /// Workspace: several shells in tabs, with history, snippets, AI, files and monitor.
+    /// Without names, the tabs that were open last time come back.
     Ws {
         /// Connections to open as tabs.
         targets: Vec<String>,
+        /// Do not reopen the tabs of last time.
+        #[arg(long)]
+        new: bool,
     },
     /// List saved connections, optionally filtered.
     #[command(alias = "ls")]
@@ -105,7 +113,20 @@ enum Cmd {
         notes: Option<String>,
         #[arg(long)]
         favorite: bool,
+        /// Keep the login password in the system's password store.
+        #[arg(long)]
+        save_password: bool,
     },
+    /// Keep a connection's login password in the system's password store
+    /// (Keychain, Credential Manager, Secret Service).
+    Password {
+        name: String,
+        /// `on` stores it at the next login; `off` deletes it.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Look for a newer version on GitHub.
+    Update,
     /// Delete a saved connection.
     #[command(alias = "rm")]
     Remove { name: String },
@@ -133,11 +154,23 @@ enum Cmd {
         #[arg(long)]
         record: bool,
     },
-    /// Run one command and print its output.
+    /// Run one command and print its output as it arrives.
     Exec {
         target: String,
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
+    },
+    /// Run one command on many servers: `run --group prod -- uptime`.
+    Run(many::RunArgs),
+    /// Port forwarding: `tunnel open web -L 8080:localhost:80`.
+    Tunnel {
+        #[command(subcommand)]
+        action: tunnel::TunnelCmd,
+    },
+    /// Warnings when CPU, memory or a disk gets too full.
+    Alert {
+        #[command(subcommand)]
+        action: alert::AlertCmd,
     },
     /// Live CPU / memory / disk / network dashboard.
     Monitor {
@@ -257,8 +290,11 @@ enum ComposeCmd {
 #[derive(Subcommand)]
 enum SftpCmd {
     /// List a remote directory.
-    Ls { path: Option<String> },
-    /// Download a remote file.
+    Ls {
+        path: Option<String>,
+    },
+    /// Download a remote file. If it is interrupted, the same command goes on
+    /// where it stopped (`put` too).
     Get {
         remote: String,
         local: Option<PathBuf>,
@@ -267,6 +303,28 @@ enum SftpCmd {
     Put {
         local: PathBuf,
         remote: Option<String>,
+    },
+    /// Rename or move; never overwrites.
+    Mv {
+        from: String,
+        to: String,
+    },
+    /// Change permissions: `chmod 644 FILE`.
+    Chmod {
+        mode: String,
+        path: String,
+    },
+    /// Delete a file, or with -r a folder and everything in it.
+    Rm {
+        path: String,
+        #[arg(short, long)]
+        recursive: bool,
+        /// Do not ask before deleting a folder.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    Mkdir {
+        path: String,
     },
 }
 
@@ -481,6 +539,14 @@ enum AgentCmd {
     },
     /// Allow agents to use a connection.
     Allow { name: String },
+    /// What agents may do on a connection: `full`; `ask` (you approve commands
+    /// that look destructive, in the app or the workspace); `read-only` (no
+    /// commands at all).
+    Access {
+        name: String,
+        #[arg(value_parser = ["full", "ask", "read-only"])]
+        level: String,
+    },
     /// Stop agents from using a connection.
     Revoke { name: String },
     /// Approve an AI agent by the name it reports (see `agent status`).
@@ -533,13 +599,17 @@ enum SkillCmd {
 
 static ACCEPT_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Connect interactively (prompts for host keys and passwords).
-pub async fn connect(store: &Store, conn: &Connection) -> Result<SshSession> {
+pub fn options() -> ConnectOptions {
     let mut opts = ConnectOptions::default();
     if ACCEPT_NEW.load(std::sync::atomic::Ordering::Relaxed) {
         opts.host_key_policy = HostKeyPolicy::AcceptNew;
     }
-    SshSession::connect(conn, store, &opts, Arc::new(TerminalPrompter)).await
+    opts
+}
+
+/// Connect interactively (prompts for host keys and passwords).
+pub async fn connect(store: &Store, conn: &Connection) -> Result<SshSession> {
+    SshSession::connect(conn, store, &options(), Arc::new(TerminalPrompter)).await
 }
 
 #[tokio::main]
@@ -564,7 +634,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command.unwrap_or(Cmd::Ui) {
         Cmd::Ui => tui::run(store).await,
-        Cmd::Ws { targets } => workspace::open(store, targets).await,
+        Cmd::Ws { targets, new } => workspace::open(store, targets, !new).await,
 
         Cmd::List { query } => {
             let list = store.search(query.as_deref().unwrap_or(""));
@@ -603,6 +673,7 @@ async fn run(cli: Cli) -> Result<()> {
             tags,
             notes,
             favorite,
+            save_password,
         } => {
             let mut c = Connection::parse_destination(
                 &destination,
@@ -615,6 +686,7 @@ async fn run(cli: Cli) -> Result<()> {
             c.tags = tags;
             c.notes = notes;
             c.favorite = favorite;
+            c.save_password = save_password;
             let summary = format!("Saved {} → {}", c.name, c.destination());
             store.add(c)?;
             store.save()?;
@@ -623,11 +695,45 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Remove { name } => {
-            store
+            let old = store
                 .remove(&name)
                 .with_context(|| format!("no connection named '{name}'"))?;
             store.save()?;
+            if old.save_password
+                && let Err(e) = secrets::forget(&old, &store)
+            {
+                eprintln!("The saved password could not be deleted: {e:#}");
+            }
             println!("Removed {name}.");
+            Ok(())
+        }
+
+        Cmd::Password { name, state } => {
+            let c = store
+                .get_mut(&name)
+                .with_context(|| format!("no connection named '{name}'"))?;
+            c.save_password = state == "on";
+            let conn = c.clone();
+            store.save()?;
+            if conn.save_password {
+                println!("{name}: the password you type at the next login is kept.");
+            } else {
+                secrets::forget(&conn, &store)?;
+                println!("{name}: no password is kept.");
+            }
+            Ok(())
+        }
+
+        Cmd::Update => {
+            let u = update::check().await?;
+            if u.newer {
+                println!(
+                    "Version {} is out (this is {}): {}",
+                    u.latest, u.current, u.url
+                );
+            } else {
+                println!("Version {} is the newest.", u.current);
+            }
             Ok(())
         }
 
@@ -712,17 +818,38 @@ async fn run(cli: Cli) -> Result<()> {
             if let Ok(h) = History::for_connection(&conn.name) {
                 let _ = h.push(&command);
             }
-            let out = session.exec(&command).await?;
-            use std::io::Write;
-            std::io::stdout().write_all(&out.stdout)?;
-            std::io::stderr().write_all(&out.stderr)?;
-            let code = out.exit_status.unwrap_or(255);
+            let output = |data: &[u8], stderr: bool| {
+                if stderr {
+                    std::io::stderr().write_all(data)
+                } else {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(data)?;
+                    out.flush()
+                }
+            };
+            let code = tokio::select! {
+                r = session.exec_stream(&command, output) => r?.unwrap_or(255),
+                _ = tokio::signal::ctrl_c() => {
+                    // Giving up on it stops it on the server; let that get out.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    130
+                }
+            };
             let _ = session.close().await;
             if code != 0 {
                 std::process::exit(code as i32);
             }
             Ok(())
         }
+
+        Cmd::Run(args) => {
+            if !many::run(&store, args).await? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Cmd::Tunnel { action } => tunnel::command(&mut store, action).await,
+        Cmd::Alert { action } => alert::command(&mut store, action).await,
 
         Cmd::Monitor {
             target,
@@ -741,7 +868,7 @@ async fn run(cli: Cli) -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "hostname": m.hostname, "in_container": m.in_container, "cpu_percent": m.cpu_percent, "mem_percent": m.mem_percent,
-                        "swap_percent": m.swap_percent, "disk_percent": m.disk_percent, "load": m.load,
+                        "swap_percent": m.swap_percent, "disk_percent": m.disk_percent, "disks": m.disks, "load": m.load,
                         "rx_bytes_per_sec": m.rx_bytes_per_sec, "tx_bytes_per_sec": m.tx_bytes_per_sec,
                     }))?
                 );
@@ -753,7 +880,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Arc::new(session),
                 &conn.name,
                 Duration::from_secs(interval.max(1)),
-                conn.traffic_quota.clone(),
+                &conn,
             )
             .await;
             crate::tui::restore();
@@ -1015,7 +1142,7 @@ async fn sftp_cmd(session: &SshSession, action: SftpCmd) -> Result<()> {
         SftpCmd::Get { remote, local } => {
             let local = local
                 .unwrap_or_else(|| PathBuf::from(remote.rsplit('/').next().unwrap_or("download")));
-            let n = sftp::download(&client, &remote, &local, |n| {
+            let n = sftp::download(&client, &session.label, &remote, &local, |n| {
                 eprint!("\r{} ", monitor::human_bytes(n as f64))
             })
             .await?;
@@ -1037,6 +1164,49 @@ async fn sftp_cmd(session: &SshSession, action: SftpCmd) -> Result<()> {
             })
             .await?;
             eprintln!("\rUploaded {} to {remote}", monitor::human_bytes(n as f64));
+        }
+        SftpCmd::Mv { from, to } => {
+            sftp::rename(&client, &from, &to).await?;
+            println!("Renamed {from} to {to}.");
+        }
+        SftpCmd::Chmod { mode, path } => {
+            let mode = sftp::parse_mode(&mode)?;
+            sftp::chmod(&client, &path, mode).await?;
+            println!("{} {path}", sftp::mode_string(mode));
+        }
+        SftpCmd::Rm {
+            path,
+            recursive,
+            yes,
+        } => {
+            let folder = client
+                .symlink_metadata(path.trim_end_matches('/'))
+                .await
+                .with_context(|| format!("opening {path}"))?
+                .is_dir();
+            if folder && !recursive {
+                bail!("{path} is a folder; add -r to delete it and everything in it");
+            }
+            if folder && !yes {
+                let all = sftp::measure_remote(&client, &path).await?;
+                let question = format!(
+                    "Delete {path} with {} files ({}) (yes/no)? ",
+                    all.files + all.skipped,
+                    monitor::human_bytes(all.bytes as f64)
+                );
+                if !confirm(&question, true) {
+                    bail!("not deleted");
+                }
+            }
+            sftp::remove(&client, &path).await?;
+            println!("Deleted {path}.");
+        }
+        SftpCmd::Mkdir { path } => {
+            client
+                .create_dir(&path)
+                .await
+                .with_context(|| format!("creating {path}"))?;
+            println!("Created {path}.");
         }
     }
     Ok(())
@@ -1654,6 +1824,23 @@ async fn agent_cmd(store: &mut Store, action: AgentCmd) -> Result<()> {
             store.get_mut(&name).unwrap().agent_allowed = false;
             store.save()?;
             println!("AI agents can no longer use '{name}' (takes effect on their next call).");
+            Ok(())
+        }
+        AgentCmd::Access { name, level } => {
+            let c = store
+                .get_mut(&name)
+                .with_context(|| format!("no connection named '{name}'"))?;
+            c.agent_access = match level.as_str() {
+                "ask" => AgentAccess::Ask,
+                "read-only" => AgentAccess::ReadOnly,
+                _ => AgentAccess::Full,
+            };
+            let allowed = c.agent_allowed;
+            store.save()?;
+            println!("Agent access to '{name}': {level}.");
+            if !allowed {
+                println!("Agents may not use it yet: termirustin agent allow {name}");
+            }
             Ok(())
         }
         AgentCmd::Approve { agent } => {

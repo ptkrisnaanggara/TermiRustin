@@ -4,7 +4,9 @@
 //! Keys: Tab switches pane, Enter opens a directory, Backspace goes up,
 //! c (or F5) copies the selected file to the other pane's directory,
 //! e edits a remote file in the local editor, n makes a directory,
-//! d deletes (asks first), r refreshes, . shows hidden files, q / Esc leaves.
+//! m renames, p changes permissions, d deletes (asks first), r refreshes,
+//! . shows hidden files, q / Esc leaves. Esc also stops a copy; c continues
+//! it later, x deletes what was copied so far.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +87,15 @@ enum Prompt {
     None,
     Mkdir(String),
     Delete(String),
+    Rename(String, String),
+    Chmod(String, String),
+}
+
+/// A copy that did not finish: from which side, source and target.
+struct Partial {
+    side: Side,
+    src: String,
+    dst: String,
 }
 
 struct Browser {
@@ -96,6 +107,9 @@ struct Browser {
     status: String,
     prompt: Prompt,
     title: String,
+    /// Tells servers apart in the names of partial files.
+    server: String,
+    partial: Option<Partial>,
 }
 
 fn join_remote(dir: &str, name: &str) -> String {
@@ -178,7 +192,7 @@ impl Browser {
         }
     }
 
-    async fn copy(&mut self, terminal: &mut DefaultTerminal) {
+    async fn copy(&mut self, terminal: &mut DefaultTerminal, events: &mut EventStream) {
         let side = self.side;
         let Some(entry) = self.pane(side).selected().cloned() else {
             return;
@@ -217,7 +231,7 @@ impl Browser {
             }
             last_draw = Instant::now();
             let msg = format!(
-                "{status} {name}: {} / {}",
+                "{status} {name}: {} / {}  (Esc stops)",
                 human_bytes(done as f64),
                 human_bytes(total as f64)
             );
@@ -231,51 +245,71 @@ impl Browser {
                 );
             });
         };
-        let result = match side {
-            Side::Remote => {
-                let src = join_remote(&self.remote.dir, &name);
-                let dst = PathBuf::from(join_local(&self.local.dir, &name));
-                if dst.exists() {
-                    self.status =
-                        format!("{} already exists here; not overwritten.", dst.display());
-                    return;
-                }
-                if is_dir {
-                    sftp::download_tree(&self.sftp, &src, &dst, |n| {
-                        draw_progress(n, terminal, "Downloading")
-                    })
-                    .await
-                    .map(Copied::Tree)
-                } else {
-                    sftp::download(&self.sftp, &src, &dst, |n| {
-                        draw_progress(n, terminal, "Downloading")
-                    })
-                    .await
-                    .map(Copied::File)
-                }
-            }
-            Side::Local => {
-                let src = PathBuf::from(join_local(&self.local.dir, &name));
-                let dst = join_remote(&self.remote.dir, &name);
-                if self.sftp.try_exists(&dst).await.unwrap_or(false) {
-                    self.status = format!("{dst} already exists on the server; not overwritten.");
-                    return;
-                }
-                if is_dir {
-                    sftp::upload_tree(&self.sftp, &src, &dst, |n| {
-                        draw_progress(n, terminal, "Uploading")
-                    })
-                    .await
-                    .map(Copied::Tree)
-                } else {
-                    sftp::upload(&self.sftp, &src, &dst, |n| {
-                        draw_progress(n, terminal, "Uploading")
-                    })
-                    .await
-                    .map(Copied::File)
+        let (src, dst) = match side {
+            Side::Remote => (
+                join_remote(&self.remote.dir, &name),
+                join_local(&self.local.dir, &name),
+            ),
+            Side::Local => (
+                join_local(&self.local.dir, &name),
+                join_remote(&self.remote.dir, &name),
+            ),
+        };
+        let taken = match side {
+            Side::Remote => Path::new(&dst).exists(),
+            Side::Local => self.sftp.try_exists(&dst).await.unwrap_or(false),
+        };
+        if taken {
+            self.status = format!("{dst} already exists; not overwritten.");
+            return;
+        }
+        let result = {
+            let (sftp, server) = (&self.sftp, self.server.as_str());
+            let mut work = std::pin::pin!(async {
+                let copied = match (side, is_dir) {
+                    (Side::Remote, true) => Copied::Tree(
+                        sftp::download_tree(sftp, server, &src, Path::new(&dst), |n| {
+                            draw_progress(n, terminal, "Downloading")
+                        })
+                        .await?,
+                    ),
+                    (Side::Remote, false) => Copied::File(
+                        sftp::download(sftp, server, &src, Path::new(&dst), |n| {
+                            draw_progress(n, terminal, "Downloading")
+                        })
+                        .await?,
+                    ),
+                    (Side::Local, true) => Copied::Tree(
+                        sftp::upload_tree(sftp, Path::new(&src), &dst, |n| {
+                            draw_progress(n, terminal, "Uploading")
+                        })
+                        .await?,
+                    ),
+                    (Side::Local, false) => Copied::File(
+                        sftp::upload(sftp, Path::new(&src), &dst, |n| {
+                            draw_progress(n, terminal, "Uploading")
+                        })
+                        .await?,
+                    ),
+                };
+                anyhow::Ok(copied)
+            });
+            loop {
+                tokio::select! {
+                    r = &mut work => break r,
+                    ev = events.next() => match ev {
+                        Some(Ok(Event::Key(k)))
+                            if k.kind == KeyEventKind::Press && k.code == KeyCode::Esc =>
+                        {
+                            break Err(anyhow::anyhow!("stopped"));
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break Err(anyhow::anyhow!("stopped")),
+                    },
                 }
             }
         };
+        self.partial = result.is_err().then_some(Partial { side, src, dst });
         self.status = match result {
             Ok(copied) => {
                 let secs = started.elapsed().as_secs_f64().max(0.001);
@@ -303,13 +337,92 @@ impl Browser {
                     }
                 }
             }
-            Err(e) => format!("{e:#}"),
+            Err(e) => {
+                format!("{name}: {e:#}. c goes on where it stopped, x deletes the partial copy.")
+            }
         };
         let other = match side {
             Side::Local => Side::Remote,
             Side::Remote => Side::Local,
         };
         self.refresh(other, Some(name)).await;
+    }
+
+    async fn discard(&mut self) {
+        let Some(p) = self.partial.take() else {
+            self.status = "No unfinished copy.".into();
+            return;
+        };
+        let (result, other) = match p.side {
+            Side::Remote => (
+                sftp::discard_download(&self.sftp, &self.server, &p.src, Path::new(&p.dst)).await,
+                Side::Local,
+            ),
+            Side::Local => (
+                sftp::discard_upload(&self.sftp, Path::new(&p.src), &p.dst).await,
+                Side::Remote,
+            ),
+        };
+        self.status = match result {
+            Ok(()) => "Partial copy deleted.".into(),
+            Err(e) => format!("{e:#}"),
+        };
+        self.refresh(other, None).await;
+    }
+
+    async fn rename(&mut self, from: String, to: String) {
+        let result = match self.side {
+            Side::Local => {
+                let target = join_local(&self.local.dir, &to);
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    Err(anyhow::anyhow!("{target} already exists"))
+                } else {
+                    std::fs::rename(join_local(&self.local.dir, &from), target).map_err(Into::into)
+                }
+            }
+            Side::Remote => {
+                let dir = &self.remote.dir;
+                sftp::rename(&self.sftp, &join_remote(dir, &from), &join_remote(dir, &to)).await
+            }
+        };
+        let keep = match result {
+            Ok(()) => {
+                self.status = format!("Renamed {from} to {to}.");
+                to
+            }
+            Err(e) => {
+                self.status = format!("{e:#}");
+                from
+            }
+        };
+        self.refresh(self.side, Some(keep)).await;
+    }
+
+    async fn chmod(&mut self, name: String, mode: String) {
+        let result = match sftp::parse_mode(&mode) {
+            Err(e) => Err(e),
+            Ok(mode) => match self.side {
+                Side::Remote => {
+                    sftp::chmod(&self.sftp, &join_remote(&self.remote.dir, &name), mode).await
+                }
+                #[cfg(unix)]
+                Side::Local => {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        join_local(&self.local.dir, &name),
+                        std::fs::Permissions::from_mode(mode),
+                    )
+                    .map_err(Into::into)
+                }
+                #[cfg(not(unix))]
+                Side::Local => Err(anyhow::anyhow!("Windows has no such permissions")),
+            },
+        };
+        self.status = match result {
+            Ok(()) => format!("{name} is now {mode}."),
+            Err(e) => format!("{name}: {e:#}"),
+        };
+        self.refresh(self.side, Some(name)).await;
     }
 
     async fn mkdir(&mut self, name: String) {
@@ -342,31 +455,15 @@ impl Browser {
         else {
             return;
         };
-        let is_dir = entry.kind == EntryKind::Dir;
         let result = match side {
-            Side::Local => {
-                let p = join_local(&self.local.dir, &name);
-                if is_dir {
-                    std::fs::remove_dir(&p)
-                } else {
-                    std::fs::remove_file(&p)
-                }
-                .map_err(anyhow::Error::from)
-            }
+            Side::Local => sftp::remove_local(Path::new(&join_local(&self.local.dir, &entry.name))),
             Side::Remote => {
-                let p = join_remote(&self.remote.dir, &name);
-                if is_dir {
-                    self.sftp.remove_dir(p).await
-                } else {
-                    self.sftp.remove_file(p).await
-                }
-                .map_err(anyhow::Error::from)
+                sftp::remove(&self.sftp, &join_remote(&self.remote.dir, &entry.name)).await
             }
         };
         self.status = match result {
             Ok(()) => format!("Deleted {name}."),
-            Err(e) if is_dir => format!("{name}: {e:#} (only empty directories can be deleted)"),
-            Err(e) => format!("{name}: {e:#}"),
+            Err(e) => format!("{e:#}"),
         };
         self.refresh(side, None).await;
     }
@@ -421,19 +518,39 @@ impl Browser {
         );
         f.render_widget(
             Paragraph::new(
-                "Tab pane  Enter open  ⌫ up  c copy  e edit  n mkdir  d delete  . hidden  r refresh  q back",
+                "Tab pane  Enter open  ⌫ up  c copy  e edit  n mkdir  m rename  p chmod  d delete  . hidden  r refresh  q back",
             )
             .style(Style::new().fg(Color::DarkGray)),
             help,
         );
+        let shown = match side {
+            Side::Local => &self.local,
+            Side::Remote => &self.remote,
+        };
+        let folder = |name: &str| {
+            let entry = shown.entries.iter().find(|e| e.name == name);
+            entry.is_some_and(|e| e.kind == EntryKind::Dir)
+        };
         let (text, style) = match &self.prompt {
             Prompt::None => (self.status.clone(), Style::new().fg(Color::Yellow)),
             Prompt::Mkdir(name) => (
                 format!("New directory name: {name}"),
                 Style::new().fg(Color::Cyan),
             ),
+            Prompt::Rename(from, to) => (
+                format!("Rename {from} to: {to}"),
+                Style::new().fg(Color::Cyan),
+            ),
+            Prompt::Chmod(name, mode) => (
+                format!("Permissions of {name} (such as 644): {mode}"),
+                Style::new().fg(Color::Cyan),
+            ),
             Prompt::Delete(name) => (
-                format!("Delete {name}? (y/n)"),
+                if folder(name) {
+                    format!("Delete the folder {name} and everything in it? (y/n)")
+                } else {
+                    format!("Delete {name}? (y/n)")
+                },
                 Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
         };
@@ -527,6 +644,8 @@ pub async fn run(
         status: String::new(),
         prompt: Prompt::None,
         title: title.to_string(),
+        server: session.label.clone(),
+        partial: None,
     };
     b.refresh(Side::Local, None).await;
     b.refresh(Side::Remote, None).await;
@@ -554,6 +673,40 @@ pub async fn run(
                         b.prompt = Prompt::Mkdir(name);
                     }
                     _ => b.prompt = Prompt::Mkdir(name),
+                }
+                continue;
+            }
+            Prompt::Rename(from, mut to) => {
+                match key.code {
+                    KeyCode::Enter if !matches!(to.trim(), "" | "." | "..") && to != from => {
+                        b.rename(from, to).await;
+                    }
+                    KeyCode::Esc | KeyCode::Enter => {}
+                    KeyCode::Backspace => {
+                        to.pop();
+                        b.prompt = Prompt::Rename(from, to);
+                    }
+                    KeyCode::Char(c) if c != '/' && c != '\\' => {
+                        to.push(c);
+                        b.prompt = Prompt::Rename(from, to);
+                    }
+                    _ => b.prompt = Prompt::Rename(from, to),
+                }
+                continue;
+            }
+            Prompt::Chmod(name, mut mode) => {
+                match key.code {
+                    KeyCode::Enter => b.chmod(name, mode).await,
+                    KeyCode::Esc => {}
+                    KeyCode::Backspace => {
+                        mode.pop();
+                        b.prompt = Prompt::Chmod(name, mode);
+                    }
+                    KeyCode::Char(c @ '0'..='7') if mode.len() < 4 => {
+                        mode.push(c);
+                        b.prompt = Prompt::Chmod(name, mode);
+                    }
+                    _ => b.prompt = Prompt::Chmod(name, mode),
                 }
                 continue;
             }
@@ -591,8 +744,24 @@ pub async fn run(
                 b.pane(side).state.select(Some(0));
                 b.enter().await;
             }
-            KeyCode::Char('c') | KeyCode::F(5) => b.copy(terminal).await,
+            KeyCode::Char('c') | KeyCode::F(5) => b.copy(terminal, &mut events).await,
             KeyCode::Char('e') => b.edit(terminal).await,
+            KeyCode::Char('x') => b.discard().await,
+            KeyCode::Char('m') | KeyCode::F(2) | KeyCode::F(6) => {
+                if let Some(e) = b.pane(side).selected()
+                    && e.name != ".."
+                {
+                    b.prompt = Prompt::Rename(e.name.clone(), e.name.clone());
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(e) = b.pane(side).selected()
+                    && e.name != ".."
+                {
+                    let mode = e.mode.map(|m| format!("{m:o}")).unwrap_or_default();
+                    b.prompt = Prompt::Chmod(e.name.clone(), mode);
+                }
+            }
             KeyCode::Char('n') | KeyCode::F(7) => b.prompt = Prompt::Mkdir(String::new()),
             KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => {
                 if let Some(e) = b.pane(side).selected()

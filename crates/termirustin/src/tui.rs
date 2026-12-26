@@ -150,7 +150,7 @@ pub async fn run(store: Store) -> Result<()> {
                         Arc::new(s),
                         &conn.name,
                         Duration::from_secs(2),
-                        conn.traffic_quota.clone(),
+                        &conn,
                     )
                     .await
                     {
@@ -212,6 +212,13 @@ fn set_mouse(on: bool) {
 pub fn restore() {
     set_mouse(false);
     ratatui::restore();
+}
+
+/// Get the user's attention.
+pub fn bell() {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(b"\x07").and_then(|()| out.flush());
 }
 
 pub fn pause() {

@@ -13,6 +13,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, oneshot};
 
+use termirustin_core::access::{self, AgentAccess};
 use termirustin_core::agent_link::{self, AgentShell, Request};
 use termirustin_core::recording::{self, Recorder};
 use termirustin_core::snippets::{self, History, LineCapture};
@@ -98,6 +99,8 @@ pub struct AppState {
     prompts: Mutex<HashMap<u64, std::sync::mpsc::Sender<Option<String>>>>,
     /// Agent commands waiting for the UI to open their tab.
     agent_queue: Mutex<Vec<Request>>,
+    /// Agent commands waiting for the user's approval.
+    approvals: Mutex<HashMap<u64, Request>>,
     pub monitor_prev:
         Mutex<HashMap<String, (termirustin_core::monitor::Snapshot, std::time::Instant)>>,
 }
@@ -710,14 +713,87 @@ pub fn start_agent_link(app: AppHandle) {
             return;
         };
         while let Some(req) = rx.recv().await {
-            on_agent_request(&app, req);
+            on_agent_request(&app, req, false);
         }
     });
 }
 
-fn on_agent_request(app: &AppHandle, req: Request) {
+#[derive(Clone, Serialize)]
+struct AgentApproval {
+    id: u64,
+    connection: String,
+    agent: String,
+    command: String,
+    why: &'static str,
+}
+
+/// Show the command to the user and hold it until they answer or the agent
+/// gives up.
+fn ask_approval(app: &AppHandle, req: Request, why: &'static str) {
+    let state = app.state::<AppState>();
+    let id = state.id();
+    let question = AgentApproval {
+        id,
+        connection: req.connection.clone(),
+        agent: req.agent.clone(),
+        command: req.command.clone(),
+        why,
+    };
+    state.approvals.lock().unwrap().insert(id, req);
+    let _ = app.emit("agent-approval", question);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let state = app.state::<AppState>();
+            let mut waiting = state.approvals.lock().unwrap();
+            match waiting.get(&id) {
+                None => return,
+                Some(req) if req.abandoned() => {
+                    waiting.remove(&id);
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        let _ = app.emit("agent-approval-gone", id);
+    });
+}
+
+/// The user's answer to an "agent-approval" question.
+#[tauri::command]
+pub fn answer_agent(app: AppHandle, id: u64, approve: bool) {
+    let req = app
+        .state::<AppState>()
+        .approvals
+        .lock()
+        .unwrap()
+        .remove(&id);
+    match req {
+        // Nobody would see the result of a command the agent gave up on.
+        Some(req) if approve && req.abandoned() => {
+            let _ = app.emit("agent-approval-gone", id);
+        }
+        Some(req) if approve => on_agent_request(&app, req, true),
+        Some(req) => req.fail("the user refused this command".into()),
+        None => {}
+    }
+}
+
+fn on_agent_request(app: &AppHandle, req: Request, approved: bool) {
     let destination = match find(&req.connection) {
-        Ok(c) if c.agent_allowed => c.destination(),
+        Ok(c) if c.agent_allowed => {
+            if c.agent_access == AgentAccess::ReadOnly {
+                let msg = format!("agents may only read on '{}'", req.connection);
+                req.fail(msg);
+                return;
+            }
+            if !approved && let Some(why) = access::needs_approval(&c, &req.command) {
+                ask_approval(app, req, why);
+                return;
+            }
+            c.destination()
+        }
         Ok(_) => {
             let msg = format!("agent access to '{}' is not allowed", req.connection);
             req.fail(msg);

@@ -209,6 +209,9 @@ pub fn merge(
     for mut conn in bundle.connections {
         let local = store.get(&conn.name);
         conn.agent_allowed = local.is_some_and(|c| c.agent_allowed);
+        if let Some(c) = local {
+            conn.agent_access = c.agent_access;
+        }
         if let Some(name) = conn.identity_file.take() {
             let name = name.to_string_lossy().into_owned();
             conn.identity_file = Some(

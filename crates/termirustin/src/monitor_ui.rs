@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline};
 use termirustin_core::SshSession;
+use termirustin_core::alerts::{Alert, Watch};
 use termirustin_core::monitor::{self, Metrics, human_bytes, human_duration};
 use termirustin_core::traffic;
 use tokio::sync::mpsc;
@@ -30,8 +31,11 @@ pub async fn run(
     session: Arc<SshSession>,
     title: &str,
     interval: Duration,
-    quota: Option<traffic::QuotaConfig>,
+    conn: &termirustin_core::Connection,
 ) -> Result<()> {
+    let quota = conn.traffic_quota.clone();
+    let mut watch = Watch::default();
+    let mut warnings: Vec<Alert> = Vec::new();
     let (tx, mut rx) = mpsc::channel(8);
     let sampler = tokio::spawn(async move {
         let mut prev: Option<(monitor::Snapshot, Instant)> = None;
@@ -83,6 +87,15 @@ pub async fn run(
                     push(&mut cpu_hist, m.cpu_percent.round() as u64);
                     push(&mut rx_hist, m.rx_bytes_per_sec as u64);
                     push(&mut tx_hist, m.tx_bytes_per_sec as u64);
+                    if let Some(limits) = &conn.alerts {
+                        for a in watch.check(limits, &m) {
+                            warnings.retain(|w| w.what != a.what);
+                            if a.raised {
+                                crate::tui::bell();
+                                warnings.push(a);
+                            }
+                        }
+                    }
                     latest = Some(m);
                     error = None;
                 }
@@ -96,6 +109,7 @@ pub async fn run(
                 title,
                 latest.as_ref(),
                 error.as_deref(),
+                &warnings,
                 &cpu_hist,
                 &rx_hist,
                 &tx_hist,
@@ -147,15 +161,20 @@ fn draw(
     title: &str,
     m: Option<&Metrics>,
     error: Option<&str>,
+    warnings: &[Alert],
     cpu: &VecDeque<u64>,
     rx: &VecDeque<u64>,
     tx: &VecDeque<u64>,
     quota: Option<&Result<traffic::QuotaStatus, String>>,
 ) {
     let area = f.area();
-    let [header, gauges, quota_area, charts, footer] = Layout::vertical([
+    let disks: &[monitor::Disk] = m.map_or(&[], |m| &m.disks);
+    let mut other: Vec<&monitor::Disk> = disks.iter().filter(|d| d.mount != "/").collect();
+    let disk_rows = other.len().min(6) as u16;
+    let [header, gauges, disk_area, quota_area, charts, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(6),
+        Constraint::Length(if disk_rows > 0 { disk_rows + 2 } else { 0 }),
         Constraint::Length(if quota.is_some() { 3 } else { 0 }),
         Constraint::Min(6),
         Constraint::Length(1),
@@ -231,6 +250,37 @@ fn draw(
         disk_a,
     );
 
+    if disk_rows > 0 {
+        // The fullest ones when there are too many to show.
+        other.sort_by(|a, b| b.percent.total_cmp(&a.percent));
+        let lines: Vec<Line> = other
+            .iter()
+            .take(disk_rows as usize)
+            .map(|d| {
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {:>3.0}%  ", d.percent),
+                        Style::default().fg(level_color(d.percent)),
+                    ),
+                    Span::raw(format!(
+                        "{}  {} / {}",
+                        d.mount,
+                        human_bytes(d.used_kb as f64 * 1024.0),
+                        human_bytes(d.total_kb as f64 * 1024.0)
+                    )),
+                ])
+            })
+            .collect();
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!("Other disks ({})", other.len())),
+            ),
+            disk_area,
+        );
+    }
+
     match quota {
         Some(Ok(q)) => {
             let gb = |b: u64| b as f64 / 1e9;
@@ -299,6 +349,12 @@ fn draw(
     );
 
     let mut spans = vec![Span::raw(" q/Esc back")];
+    for w in warnings {
+        spans.push(Span::styled(
+            format!("  ⚠ {w}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(e) = error {
         spans.push(Span::styled(
             format!("  ·  last sample failed: {e}"),

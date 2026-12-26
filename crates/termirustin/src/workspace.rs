@@ -6,14 +6,19 @@
 //! Alt+1..9 switch tab, Alt+n / Alt+p next / previous, Alt+t new tab,
 //! Alt+d duplicate, Alt+w close, Alt+j history, Alt+s snippets, Alt+k AI
 //! command, Alt+l AI explain, Alt+f files, Alt+m monitor, Alt+r record,
+//! Alt+v split view, Alt+o other pane, Alt+/ search, Alt+u tunnels,
 //! Shift+PgUp/PgDn scroll back, Alt+h help, Alt+q quit.
+//!
+//! When a connection is lost, its tabs get a new shell once the server can be
+//! reached again.
 //!
 //! The mouse is captured: the wheel scrolls back, dragging selects text and
 //! copies it (OSC 52), a right click pastes it. Programs that ask for the
 //! mouse get it, unless Shift is held.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,11 +36,21 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use russh::ChannelMsg;
 use tokio::sync::mpsc;
 
+use termirustin_core::access::{self, AgentAccess};
+use termirustin_core::forward::{self, Forward, Tunnel};
 use termirustin_core::recording::Recorder;
 use termirustin_core::snippets::{self, History, LineCapture, Snippets};
+use termirustin_core::ssh::refused;
 use termirustin_core::{Connection, SshSession, Store, ai};
 
 const SCROLLBACK: usize = 5000;
+/// How long to try to get a lost connection back.
+const RECONNECT_FOR: Duration = Duration::from_secs(3600);
+/// What a full-screen program may have left switched on when its connection
+/// was lost, and a line between the old shell and the new one.
+const RESET_MODES: &[u8] = b"\x1b[?1049l\x1b[?1l\x1b>\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\
+\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[r\x1b[0m\x1b[999;1H\r\n\
+\x1b[2m-- connected again, in a new shell --\x1b[0m\r\n";
 
 /// Commands from the UI to a tab's channel task.
 enum TabCmd {
@@ -53,6 +68,16 @@ pub enum AppEvent {
     /// A command from an AI agent (via the Agent Bridge) to run in a tab
     /// labelled with the agent's name.
     Agent(crate::agent_link::Request),
+    /// News about a connection that was lost.
+    Link(String, Link),
+    /// A tunnel (connection and rule) is up, or could not be started.
+    Tunnel((String, String), Result<Tunnel, String>),
+}
+
+pub enum Link {
+    Lost,
+    Back(Arc<SshSession>),
+    GivenUp(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,6 +120,10 @@ struct Tab {
     zmodem_wait: Option<(crate::zmodem::Direction, Vec<u8>)>,
     /// Text selected with the mouse.
     sel: Option<Selection>,
+    /// Columns and rows, those of the pane it was last shown in.
+    size: (u16, u16),
+    /// The connection was lost and is being tried again.
+    waiting: bool,
 }
 
 /// A mouse selection. Lines are counted so that they stay put while the
@@ -130,7 +159,9 @@ impl Tab {
         if self.recorder.is_some() {
             s.push_str(" ●");
         }
-        if self.ended.is_some() {
+        if self.waiting {
+            s.push_str(" (reconnecting)");
+        } else if self.ended.is_some() {
             s.push_str(" (ended)");
         }
         s
@@ -188,6 +219,19 @@ enum Overlay {
     ConfirmQuit,
     /// The server of this tab wants to send files (sz).
     ConfirmReceive(u64),
+    /// An agent wants to run a command that looks destructive.
+    ConfirmAgent {
+        request: Box<crate::agent_link::Request>,
+        why: &'static str,
+        scroll: u16,
+    },
+    /// Looking for text in the active tab.
+    Search {
+        query: String,
+        /// Line (as in [`Selection`]) and column of the match shown.
+        at: Option<(i64, u16)>,
+        count: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -195,10 +239,13 @@ enum PickKind {
     NewTab,
     History,
     Snippet,
+    Tunnel,
 }
 
 enum InputKind {
     Ai,
+    /// A port forwarding rule for this connection.
+    Forward(String),
     ZmodemSend(u64),
     SnippetVar {
         command: String,
@@ -216,6 +263,8 @@ enum Action {
     Reconnect(usize),
     Monitor,
     Files,
+    /// Run an agent's command the user has just approved.
+    Agent(Box<crate::agent_link::Request>),
 }
 
 pub struct Workspace {
@@ -233,6 +282,26 @@ pub struct Workspace {
     body: Rect,
     /// The last text copied with the mouse; a right click pastes it.
     clip: String,
+    /// Two tabs shown side by side, by id, and which one has the focus.
+    split: Option<([u64; 2], usize)>,
+    /// Tabs on screen: index and place.
+    panes: Vec<(usize, Rect)>,
+    /// Agents' commands waiting for the user's approval.
+    approvals: VecDeque<crate::agent_link::Request>,
+    /// Connections being tried again, by name.
+    lost: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Running tunnels by connection and rule; None: starting.
+    tunnels: HashMap<(String, String), Option<Tunnel>>,
+    /// Where to remember the open tabs, and what was written last.
+    remember: Option<(PathBuf, Vec<String>)>,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        for task in self.lost.values() {
+            task.abort();
+        }
+    }
 }
 
 impl Workspace {
@@ -251,6 +320,84 @@ impl Workspace {
             size: (80, 24),
             body: Rect::default(),
             clip: String::new(),
+            split: None,
+            panes: Vec::new(),
+            approvals: VecDeque::new(),
+            lost: HashMap::new(),
+            tunnels: HashMap::new(),
+            remember: None,
+        }
+    }
+
+    /// Write down which tabs are open, when that changed.
+    fn remember_tabs(&mut self) {
+        let Some((path, last)) = &mut self.remember else {
+            return;
+        };
+        let now: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.agent.is_none())
+            .map(|t| t.conn.name.clone())
+            .collect();
+        if now != *last {
+            if let Ok(json) = serde_json::to_vec(&now) {
+                let _ = std::fs::write(path, json);
+            }
+            *last = now;
+        }
+    }
+
+    /// Keep the split view in step with the tabs: the active one is always
+    /// in it, and it ends when one of its tabs is closed.
+    fn update_split(&mut self) {
+        let Some((mut ids, mut focus)) = self.split.take() else {
+            return;
+        };
+        let Some(active) = self.tabs.get(self.active).map(|t| t.id) else {
+            return;
+        };
+        if !ids.iter().all(|id| self.tab_index(*id).is_some()) {
+            return;
+        }
+        match ids.iter().position(|id| *id == active) {
+            Some(i) => focus = i,
+            None => ids[focus] = active,
+        }
+        self.split = Some((ids, focus));
+    }
+
+    /// Show a second tab next to the active one, or go back to one.
+    fn toggle_split(&mut self) {
+        if self.split.take().is_some() {
+            return;
+        }
+        if self.tabs.len() < 2 {
+            self.status = "Split view needs two tabs: Alt+t opens one, Alt+d duplicates.".into();
+            return;
+        }
+        let next = (self.active + 1) % self.tabs.len();
+        self.split = Some(([self.tabs[self.active].id, self.tabs[next].id], 0));
+    }
+
+    /// Show the next question from an agent once no other dialog is open.
+    fn ask_approval(&mut self) {
+        if let Some(Overlay::ConfirmAgent { request, .. }) = &self.overlay
+            && request.abandoned()
+        {
+            self.overlay = None;
+            self.status = "The agent gave up waiting for your approval.".into();
+        }
+        self.approvals.retain(|r| !r.abandoned());
+        if self.overlay.is_none()
+            && let Some(request) = self.approvals.pop_front()
+        {
+            let why = access::dangerous(&request.command).unwrap_or("needs your approval");
+            self.overlay = Some(Overlay::ConfirmAgent {
+                request: Box::new(request),
+                why,
+                scroll: 0,
+            });
         }
     }
 
@@ -292,6 +439,8 @@ impl Workspace {
         let mut events = EventStream::new();
         let mut redraw = tokio::time::interval(Duration::from_millis(500));
         loop {
+            self.remember_tabs();
+            self.ask_approval();
             terminal.draw(|f| self.draw(f))?;
             let action = tokio::select! {
                 ev = events.next() => match ev {
@@ -319,15 +468,20 @@ impl Workspace {
                 }
                 Action::Reconnect(index) => {
                     drop(events);
-                    let (conn, agent) = {
+                    let (conn, agent, old_id) = {
                         let old = &self.tabs[index];
-                        (old.conn.clone(), old.agent.clone())
+                        (old.conn.clone(), old.agent.clone(), old.id)
                     };
                     // Put the new tab where the old one was. If connecting
                     // fails, the old one stays, to try again.
                     if self.open_tab(terminal, conn, agent).await.is_some()
                         && let Some(new) = self.tabs.pop()
                     {
+                        if let Some((ids, _)) = &mut self.split {
+                            for id in ids.iter_mut().filter(|id| **id == old_id) {
+                                *id = new.id;
+                            }
+                        }
                         self.tabs[index] = new;
                     }
                     self.active = index;
@@ -336,6 +490,11 @@ impl Workspace {
                 Action::Monitor => {
                     drop(events);
                     self.monitor(terminal).await;
+                    events = EventStream::new();
+                }
+                Action::Agent(request) => {
+                    drop(events);
+                    self.on_agent_request(*request, true, terminal).await;
                     events = EventStream::new();
                 }
                 Action::Files => {
@@ -433,6 +592,8 @@ impl Workspace {
             zmodem: None,
             zmodem_wait: None,
             sel: None,
+            size: (cols, rows),
+            waiting: false,
         });
         self.active = self.tabs.len() - 1;
         self.status.clear();
@@ -441,6 +602,149 @@ impl Workspace {
 
     fn tab_index(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// A shell ended without saying how. If its connection is gone, try to
+    /// get it back, without asking anything: the user may not be there.
+    fn reconnect_later(&mut self, conn: &Connection) {
+        let name = conn.name.clone();
+        let Some(session) = self.sessions.get(&name).cloned() else {
+            return;
+        };
+        if self.lost.get(&name).is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let conn = conn.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let say = |state| tx.send(AppEvent::Link(conn.name.clone(), state)).is_ok();
+            if !session.is_closed() || !say(Link::Lost) {
+                return;
+            }
+            let connect = forward::connector(conn.clone(), crate::options(), None);
+            let started = std::time::Instant::now();
+            let mut wait = 1;
+            loop {
+                match connect().await {
+                    Ok(s) => {
+                        say(Link::Back(s));
+                        return;
+                    }
+                    Err(e) if refused(&e) || started.elapsed() > RECONNECT_FOR => {
+                        say(Link::GivenUp(format!("{e:#}")));
+                        return;
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                wait = (wait * 2).min(30);
+            }
+        });
+        self.lost.insert(name, task);
+    }
+
+    async fn on_link(&mut self, name: String, state: Link) {
+        let mine = |t: &Tab| t.conn.name == name && t.ended == Some(None);
+        match state {
+            Link::Lost => {
+                self.tabs
+                    .iter_mut()
+                    .filter(|t| mine(t))
+                    .for_each(|t| t.waiting = true);
+                self.status = format!("Lost the connection to {name}; trying again…");
+            }
+            Link::GivenUp(e) => {
+                self.tabs
+                    .iter_mut()
+                    .filter(|t| mine(t))
+                    .for_each(|t| t.waiting = false);
+                self.status = format!("{name}: {e}");
+            }
+            Link::Back(session) => {
+                let _ = self.store.reload();
+                self.sessions.insert(name.clone(), session.clone());
+                for tab in self.tabs.iter_mut().filter(|t| mine(t)) {
+                    tab.waiting = false;
+                    let (cols, rows) = tab.size;
+                    let open = session.open_shell("xterm-256color", cols as u32, rows as u32);
+                    match tokio::time::timeout(Duration::from_secs(15), open).await {
+                        Ok(Ok(channel)) => {
+                            let (tx, rx) = mpsc::unbounded_channel();
+                            tokio::spawn(pump(tab.id, channel, rx, self.tx.clone()));
+                            if let Some(c) = self.store.get(&name) {
+                                tab.conn = c.clone();
+                            }
+                            tab.tx = tx;
+                            tab.ended = None;
+                            tab.capture = LineCapture::default();
+                            tab.agent_shell = Default::default();
+                            tab.zmodem = None;
+                            tab.zmodem_wait = None;
+                            tab.parser.process(RESET_MODES);
+                            self.status = format!("Connected to {name} again, in a new shell.");
+                        }
+                        Ok(Err(e)) => self.status = format!("{name}: {e:#}"),
+                        Err(_) => self.status = format!("{name}: no shell within 15 seconds"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rules of the active tab's connection, to switch on and off.
+    fn open_tunnels(&mut self) {
+        let _ = self.store.reload();
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let name = &tab.conn.name;
+        let mut items = Vec::new();
+        for rule in self.store.get(name).map_or(&[][..], |c| &c.forwards) {
+            let id = rule.to_string();
+            let state = match self.tunnels.get(&(name.clone(), id.clone())) {
+                None => "off".into(),
+                Some(None) => "starting…".into(),
+                Some(Some(t)) => crate::tunnel::describe(&t.status()),
+            };
+            let mark = if state == "off" { "○" } else { "●" };
+            let public = if rule.is_public() {
+                "  (open to other computers)"
+            } else {
+                ""
+            };
+            items.push((format!("{mark} {id}{public}\n{state}"), id));
+        }
+        items.push(("+ Add a rule…".into(), String::new()));
+        self.picker(
+            PickKind::Tunnel,
+            "Tunnels — Enter switches on or off",
+            items,
+        );
+    }
+
+    fn toggle_tunnel(&mut self, name: String, rule: Forward) {
+        let key = (name.clone(), rule.to_string());
+        if self.tunnels.remove(&key).is_some() {
+            self.status = format!("Tunnel {rule} is off.");
+            return;
+        }
+        let Some(conn) = self.store.get(&name).cloned() else {
+            return;
+        };
+        let first = self
+            .sessions
+            .get(&name)
+            .filter(|s| s.serves(&conn, &self.store))
+            .cloned();
+        let connector = forward::connector(conn, crate::options(), first);
+        self.status = format!("Starting {rule}…");
+        self.tunnels.insert(key.clone(), None);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let started = Tunnel::start(rule, connector).await;
+            let _ = tx.send(AppEvent::Tunnel(key, started.map_err(|e| format!("{e:#}"))));
+        });
     }
 
     async fn on_app_event(&mut self, ev: AppEvent, terminal: &mut DefaultTerminal) {
@@ -525,6 +829,24 @@ impl Workspace {
                     }
                 }
             }
+            AppEvent::Link(name, state) => self.on_link(name, state).await,
+            AppEvent::Tunnel(key, result) => {
+                // Switched off again before it was up: dropped here.
+                if !matches!(self.tunnels.get(&key), Some(None)) {
+                    return;
+                }
+                match result {
+                    Ok(t) => {
+                        self.status =
+                            format!("Tunnel {}: {}", key.1, crate::tunnel::describe(&t.status()));
+                        self.tunnels.insert(key, Some(t));
+                    }
+                    Err(e) => {
+                        self.status = format!("Tunnel {}: {e}", key.1);
+                        self.tunnels.remove(&key);
+                    }
+                }
+            }
             AppEvent::Closed(id, code) => {
                 let Some(i) = self.tab_index(id) else { return };
                 let tab = &mut self.tabs[i];
@@ -536,6 +858,10 @@ impl Workspace {
                     }
                 }
                 tab.agent_shell.closed();
+                if code.is_none() {
+                    let conn = tab.conn.clone();
+                    self.reconnect_later(&conn);
+                }
             }
             AppEvent::Ai(id, kind, result) => {
                 if !matches!(self.overlay, Some(Overlay::Busy(_))) {
@@ -573,13 +899,14 @@ impl Workspace {
                     }
                 });
             }
-            AppEvent::Agent(req) => self.on_agent_request(req, terminal).await,
+            AppEvent::Agent(req) => self.on_agent_request(req, false, terminal).await,
         }
     }
 
     async fn on_agent_request(
         &mut self,
         req: crate::agent_link::Request,
+        approved: bool,
         terminal: &mut DefaultTerminal,
     ) {
         // `agent allow` and `agent revoke` apply while the workspace is open.
@@ -592,6 +919,16 @@ impl Workspace {
         if !conn.agent_allowed {
             let msg = format!("agent access to '{}' is not allowed", req.connection);
             req.fail(msg);
+            return;
+        }
+        if conn.agent_access == AgentAccess::ReadOnly {
+            let msg = format!("agents may only read on '{}'", req.connection);
+            req.fail(msg);
+            return;
+        }
+        if !approved && access::needs_approval(&conn, &req.command).is_some() {
+            crate::tui::bell();
+            self.approvals.push_back(req);
             return;
         }
         // Reuse the agent's tab for this connection, or open one. Not a tab
@@ -643,7 +980,8 @@ impl Workspace {
             Event::Paste(text) => {
                 if let Some(Overlay::Input { text: t, .. }) = &mut self.overlay {
                     t.push_str(text.lines().next().unwrap_or(""));
-                } else if let Some(tab) = self.tabs.get_mut(self.active)
+                } else if self.overlay.is_none()
+                    && let Some(tab) = self.tabs.get_mut(self.active)
                     && tab.ended.is_none()
                 {
                     let text = text.replace("\r\n", "\r").replace('\n', "\r");
@@ -671,6 +1009,15 @@ impl Workspace {
     /// click pastes. Programs that ask for the mouse (vim, htop, tmux…) get
     /// it instead, unless Shift is held.
     fn on_mouse(&mut self, m: MouseEvent) {
+        if matches!(m.kind, MouseEventKind::Down(_))
+            && let Some((index, area)) = self
+                .panes
+                .iter()
+                .find(|(_, a)| a.contains((m.column, m.row).into()))
+            && *index != self.active
+        {
+            (self.active, self.body) = (*index, *area);
+        }
         let body = self.body;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
@@ -834,6 +1181,30 @@ impl Workspace {
                     self.overlay = Some(Overlay::Help);
                     return Action::None;
                 }
+                'v' => {
+                    self.toggle_split();
+                    return Action::None;
+                }
+                'o' => {
+                    if let Some((ids, focus)) = self.split
+                        && let Some(i) = self.tab_index(ids[1 - focus])
+                    {
+                        self.active = i;
+                    }
+                    return Action::None;
+                }
+                'u' => {
+                    self.open_tunnels();
+                    return Action::None;
+                }
+                '/' if !self.tabs.is_empty() => {
+                    self.overlay = Some(Overlay::Search {
+                        query: String::new(),
+                        at: None,
+                        count: 0,
+                    });
+                    return Action::None;
+                }
                 _ => {}
             }
             // The rest need a live tab.
@@ -923,7 +1294,7 @@ impl Workspace {
         if key.modifiers.contains(KeyModifiers::SHIFT)
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         {
-            let page = self.size.1.max(2) as usize / 2;
+            let page = tab.size.1.max(2) as usize / 2;
             tab.scroll = if key.code == KeyCode::PageUp {
                 tab.scroll + page
             } else {
@@ -981,6 +1352,9 @@ impl Workspace {
         let name = tab.conn.name.clone();
         if !self.tabs.iter().any(|t| t.conn.name == name) {
             self.sessions.remove(&name);
+            if let Some(task) = self.lost.remove(&name) {
+                task.abort();
+            }
         }
         if self.active >= self.tabs.len() && self.active > 0 {
             self.active -= 1;
@@ -988,10 +1362,10 @@ impl Workspace {
     }
 
     fn toggle_recording(&mut self) {
-        let size = self.size;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        let size = tab.size;
         if let Some(rec) = tab.recorder.take() {
             self.status = match rec.finish() {
                 Ok(p) => format!("Recording saved to {}", p.display()),
@@ -1078,6 +1452,13 @@ impl Workspace {
     }
 
     fn on_overlay_key(&mut self, key: KeyEvent) -> Action {
+        if matches!(self.overlay, Some(Overlay::ConfirmAgent { .. })) {
+            return self.on_approval_key(key);
+        }
+        if matches!(self.overlay, Some(Overlay::Search { .. })) {
+            self.on_search_key(key);
+            return Action::None;
+        }
         let Some(overlay) = self.overlay.as_mut() else {
             return Action::None;
         };
@@ -1096,6 +1477,7 @@ impl Workspace {
             return Action::None;
         }
         match overlay {
+            Overlay::ConfirmAgent { .. } | Overlay::Search { .. } => {}
             Overlay::Help | Overlay::Busy(_) => {
                 if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
                     self.overlay = None;
@@ -1193,6 +1575,71 @@ impl Workspace {
         Action::None
     }
 
+    /// Not a plain letter: the question can appear while the user types.
+    fn on_approval_key(&mut self, key: KeyEvent) -> Action {
+        let Some(Overlay::ConfirmAgent { scroll, .. }) = &mut self.overlay else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(Overlay::ConfirmAgent { request, .. }) = self.overlay.take() {
+                    return Action::Agent(request);
+                }
+            }
+            KeyCode::Esc => {
+                if let Some(Overlay::ConfirmAgent { request, .. }) = self.overlay.take() {
+                    request.fail("the user refused this command".into());
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_search_key(&mut self, key: KeyEvent) {
+        let (Some(Overlay::Search { query, at, count }), Some(tab)) =
+            (&mut self.overlay, self.tabs.get_mut(self.active))
+        else {
+            self.overlay = None;
+            return;
+        };
+        let mut older = true;
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = None;
+                return;
+            }
+            KeyCode::Enter | KeyCode::Up => {}
+            KeyCode::Down => older = false,
+            KeyCode::Backspace => {
+                query.pop();
+                *at = None;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                query.clear();
+                *at = None;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                query.push(c);
+                *at = None;
+            }
+            _ => return,
+        }
+        let hits = find_all(tab, &needle(query));
+        *count = hits.len();
+        let next = match *at {
+            None => hits.last(),
+            Some(now) if older => hits.iter().rev().find(|h| **h < now).or(hits.last()),
+            Some(now) => hits.iter().find(|h| **h > now).or(hits.first()),
+        };
+        *at = next.copied();
+        if let Some((line, _)) = *at {
+            show_line(tab, line);
+        }
+    }
+
     /// Put text at the active tab's prompt.
     fn insert(&mut self, text: &str) {
         if let Some(tab) = self.tabs.get_mut(self.active)
@@ -1212,6 +1659,20 @@ impl Workspace {
             },
             PickKind::History => {
                 self.insert(&value);
+            }
+            PickKind::Tunnel => {
+                let Some(name) = self.tabs.get(self.active).map(|t| t.conn.name.clone()) else {
+                    return Action::None;
+                };
+                if value.is_empty() {
+                    self.overlay = Some(Overlay::Input {
+                        kind: InputKind::Forward(name),
+                        title: "L port:host:port, R port:host:port, or D port (SOCKS)".into(),
+                        text: "L ".into(),
+                    });
+                } else if let Ok(rule) = value.parse() {
+                    self.toggle_tunnel(name, rule);
+                }
             }
             PickKind::Snippet => {
                 let names = snippets::placeholders(&value);
@@ -1238,6 +1699,30 @@ impl Workspace {
             InputKind::Ai => {
                 if !text.trim().is_empty() {
                     self.spawn_ai(AiKind::Suggest, text);
+                }
+            }
+            InputKind::Forward(name) => {
+                let rule: Forward = match text.parse() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.status = format!("{e:#}");
+                        return;
+                    }
+                };
+                let _ = self.store.reload();
+                let Some(conn) = self.store.get_mut(&name) else {
+                    self.status = format!("{name} is not a saved connection.");
+                    return;
+                };
+                if !conn.forwards.contains(&rule) {
+                    conn.forwards.push(rule.clone());
+                    if let Err(e) = self.store.save() {
+                        self.status = format!("{e:#}");
+                        return;
+                    }
+                }
+                if !self.tunnels.contains_key(&(name.clone(), rule.to_string())) {
+                    self.toggle_tunnel(name, rule);
                 }
             }
             InputKind::ZmodemSend(id) => {
@@ -1350,7 +1835,7 @@ impl Workspace {
             session,
             &conn.name,
             Duration::from_secs(2),
-            conn.traffic_quota.clone(),
+            self.store.get(&conn.name).unwrap_or(&conn),
         )
         .await
         {
@@ -1383,13 +1868,39 @@ impl Workspace {
             Constraint::Length(1),
         ])
         .areas(f.area());
+        // What each tab on screen gets.
+        self.update_split();
+        self.size = (body.width.max(2), body.height.max(2));
+        self.panes = match self.split {
+            Some((ids, _)) if body.width >= 20 => {
+                let [left, line, right] = Layout::horizontal([
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                    Constraint::Fill(1),
+                ])
+                .areas(body);
+                f.render_widget(
+                    Block::default()
+                        .borders(Borders::LEFT)
+                        .border_style(Style::new().fg(Color::DarkGray)),
+                    line,
+                );
+                let index = |id| self.tab_index(id).expect("checked by update_split");
+                vec![(index(ids[0]), left), (index(ids[1]), right)]
+            }
+            _ => vec![(self.active, body)],
+        };
         self.body = body;
-
-        // Follow the window size.
-        let size = (body.width.max(2), body.height.max(2));
-        if size != self.size {
-            self.size = size;
-            for tab in &mut self.tabs {
+        for (index, area) in self.panes.clone() {
+            if index == self.active {
+                self.body = area;
+            }
+            // Follow the size of the window or pane.
+            let size = (area.width.max(2), area.height.max(2));
+            if let Some(tab) = self.tabs.get_mut(index)
+                && tab.size != size
+            {
+                tab.size = size;
                 tab.parser.screen_mut().set_size(nz(size.1), nz(size.0));
                 let _ = tab.tx.send(TabCmd::Resize(size.0, size.1));
                 if let Some(rec) = tab.recorder.as_mut() {
@@ -1424,62 +1935,75 @@ impl Workspace {
         ));
         f.render_widget(Line::from(spans), bar);
 
-        // Terminal.
-        match self.tabs.get(self.active) {
-            Some(tab) => {
-                render_screen(tab.parser.screen(), body, f.buffer_mut());
-                if let Some(sel) = &tab.sel {
-                    highlight(sel, tab.scroll, tab.parser.screen(), body, f.buffer_mut());
-                }
-                let screen = tab.parser.screen();
-                if tab.ended.is_some() {
-                    let msg = format!(
-                        " Session ended (exit {}). Enter reconnects, Alt+w closes. ",
-                        tab.ended.flatten().map_or("?".into(), |c| c.to_string())
-                    );
-                    let w = (msg.chars().count() as u16).min(body.width);
-                    let area = Rect::new(body.x, body.bottom().saturating_sub(1), w, 1);
-                    f.render_widget(Clear, area);
-                    f.render_widget(
-                        Paragraph::new(msg).style(Style::new().bg(Color::Red).fg(Color::White)),
-                        area,
-                    );
-                } else if tab.zmodem.is_some() {
-                    let msg = " File transfer in progress (rz/sz). Ctrl+C cancels. ";
-                    let w = (msg.chars().count() as u16).min(body.width);
-                    let area = Rect::new(body.x, body.bottom().saturating_sub(1), w, 1);
-                    f.render_widget(Clear, area);
-                    f.render_widget(
-                        Paragraph::new(msg).style(Style::new().bg(Color::Cyan).fg(Color::Black)),
-                        area,
-                    );
-                } else if tab.scroll == 0 && !screen.hide_cursor() && self.overlay.is_none() {
-                    let (row, col) = screen.cursor_position();
-                    f.set_cursor_position((body.x + col, body.y + row));
-                }
-                if tab.scroll > 0 {
-                    let msg = format!(" scrolled back {} lines (Shift+PgDn) ", tab.scroll);
-                    let w = (msg.len() as u16).min(body.width);
-                    f.render_widget(
-                        Paragraph::new(msg).style(Style::new().bg(Color::Yellow).fg(Color::Black)),
-                        Rect::new(body.right().saturating_sub(w), body.y, w, 1),
-                    );
-                }
+        // Terminals.
+        let query = match &self.overlay {
+            Some(Overlay::Search { query, at, .. }) => Some((needle(query), *at)),
+            _ => None,
+        };
+        for (index, area) in self.panes.clone() {
+            let Some(tab) = self.tabs.get(index) else {
+                continue;
+            };
+            let focused = index == self.active;
+            render_screen(tab.parser.screen(), area, f.buffer_mut());
+            if let Some(sel) = &tab.sel {
+                highlight(sel, tab.scroll, tab.parser.screen(), area, f.buffer_mut());
             }
-            None => {
-                let text = vec![
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "  TermiRustin workspace",
-                        Style::new().add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from(
-                        "  No open tabs. Press Alt+t (or Enter) to open a connection, Alt+q to quit.",
-                    ),
-                ];
-                f.render_widget(Paragraph::new(text), body);
+            if focused && let Some((needle, at)) = &query {
+                mark_matches(tab, needle, *at, area, f.buffer_mut());
             }
+            let screen = tab.parser.screen();
+            let note = |f: &mut ratatui::Frame, msg: &str, style: Style| {
+                let w = (msg.chars().count() as u16).min(area.width);
+                let line = Rect::new(area.x, area.bottom().saturating_sub(1), w, 1);
+                f.render_widget(Clear, line);
+                f.render_widget(Paragraph::new(msg).style(style), line);
+            };
+            if tab.waiting {
+                note(
+                    f,
+                    " Connection lost, trying again. Enter tries now, Alt+w closes. ",
+                    Style::new().bg(Color::Yellow).fg(Color::Black),
+                );
+            } else if tab.ended.is_some() {
+                let msg = format!(
+                    " Session ended (exit {}). Enter reconnects, Alt+w closes. ",
+                    tab.ended.flatten().map_or("?".into(), |c| c.to_string())
+                );
+                note(f, &msg, Style::new().bg(Color::Red).fg(Color::White));
+            } else if tab.zmodem.is_some() {
+                note(
+                    f,
+                    " File transfer in progress (rz/sz). Ctrl+C cancels. ",
+                    Style::new().bg(Color::Cyan).fg(Color::Black),
+                );
+            } else if focused && tab.scroll == 0 && !screen.hide_cursor() && self.overlay.is_none()
+            {
+                let (row, col) = screen.cursor_position();
+                f.set_cursor_position((area.x + col, area.y + row));
+            }
+            if tab.scroll > 0 {
+                let msg = format!(" scrolled back {} lines (Shift+PgDn) ", tab.scroll);
+                let w = (msg.len() as u16).min(area.width);
+                f.render_widget(
+                    Paragraph::new(msg).style(Style::new().bg(Color::Yellow).fg(Color::Black)),
+                    Rect::new(area.right().saturating_sub(w), area.y, w, 1),
+                );
+            }
+        }
+        if self.tabs.is_empty() {
+            let text = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  TermiRustin workspace",
+                    Style::new().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(
+                    "  No open tabs. Press Alt+t (or Enter) to open a connection, Alt+q to quit.",
+                ),
+            ];
+            f.render_widget(Paragraph::new(text), body);
         }
 
         // Status line.
@@ -1495,13 +2019,29 @@ impl Workspace {
                 }
             })
             .unwrap_or_default();
+        let running = self.tunnels.values().flatten().count();
+        let right = match running {
+            0 => right,
+            n => format!("⇄ {n}  {right}"),
+        };
+        let left = match &self.overlay {
+            Some(Overlay::Search { query, at, count }) => {
+                let found = match (query.is_empty(), at) {
+                    (true, _) => String::new(),
+                    (false, None) => "not found  ".into(),
+                    (false, Some(_)) => format!("{count} found  "),
+                };
+                format!("Search: {query}▏ {found}(↑ older, ↓ newer, Esc closes)")
+            }
+            _ => self.status.clone(),
+        };
         let [left_area, right_area] = Layout::horizontal([
             Constraint::Min(1),
             Constraint::Length(right.chars().count().min(60) as u16 + 1),
         ])
         .areas(status);
         f.render_widget(
-            Paragraph::new(self.status.as_str()).style(Style::new().fg(Color::Yellow)),
+            Paragraph::new(left).style(Style::new().fg(Color::Yellow)),
             left_area,
         );
         f.render_widget(
@@ -1592,6 +2132,12 @@ const HELP: &[(&str, &str)] = &[
     ("Alt+t", "new tab"),
     ("Alt+d", "duplicate tab (same connection)"),
     ("Alt+w", "close tab"),
+    (
+        "Alt+v / Alt+o",
+        "two tabs side by side / go to the other one",
+    ),
+    ("Alt+/", "search the text of this tab"),
+    ("Alt+u", "tunnels: port forwarding on and off"),
     ("Alt+j", "command history (inserts, does not run)"),
     ("Alt+s", "snippets, with {{placeholders}}"),
     ("Alt+k", "AI: describe a command, insert it"),
@@ -1654,6 +2200,63 @@ fn draw_overlay(f: &mut ratatui::Frame, overlay: &mut Overlay) {
             f.render_widget(
                 Paragraph::new(" Close all tabs and quit? (y/n)")
                     .block(Block::default().borders(Borders::ALL)),
+                area,
+            );
+        }
+        Overlay::Search { .. } => {} // in the status line
+        Overlay::ConfirmAgent {
+            request,
+            why,
+            scroll,
+        } => {
+            let red = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "{} wants to run this on {}. It {why}.",
+                        request.agent, request.connection
+                    ),
+                    red,
+                )),
+                Line::from(""),
+            ];
+            // Nothing in the command may change how it looks here.
+            let shown: String = request
+                .command
+                .chars()
+                .map(|c| {
+                    if c.is_control() && c != '\n' {
+                        '␛'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            lines.extend(shown.lines().map(|l| Line::from(l.to_string())));
+            let width = screen.width.saturating_sub(8).clamp(20, 100);
+            let rows: usize = lines
+                .iter()
+                .map(|l| l.width() / (width as usize - 2).max(1) + 1)
+                .sum();
+            let area = centered(
+                screen,
+                width,
+                (rows as u16 + 2).min(screen.height.saturating_sub(2)),
+            );
+            let hidden = (rows as u16).saturating_sub(area.height.saturating_sub(2));
+            *scroll = (*scroll).min(hidden);
+            let more = if hidden > 0 { "↑↓ shows all, " } else { "" };
+            f.render_widget(Clear, area);
+            f.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((*scroll, 0))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(red)
+                            .title(format!(" {more}Ctrl+Y allows, Esc refuses ")),
+                    ),
                 area,
             );
         }
@@ -1813,6 +2416,100 @@ async fn pump(
         }
     }
     let _ = tx.send(AppEvent::Closed(id, exit));
+}
+
+/// Text to look for, for a search that ignores case.
+fn needle(query: &str) -> Vec<char> {
+    query.chars().map(lower).collect()
+}
+
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Where `needle` is in a row on screen: first and last column.
+fn matches(screen: &vt100::Screen, row: u16, needle: &[char]) -> Vec<(u16, u16)> {
+    let mut chars = Vec::new();
+    for col in 0..screen.size().1.get() {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let text = cell.contents();
+        chars.push((col, text.chars().next().map_or(' ', lower)));
+    }
+    if needle.is_empty() || needle.len() > chars.len() {
+        return Vec::new();
+    }
+    chars
+        .windows(needle.len())
+        .filter(|w| w.iter().map(|c| &c.1).eq(needle))
+        .map(|w| (w[0].0, w[w.len() - 1].0))
+        .collect()
+}
+
+/// Every match in a tab, scrollback included, oldest first.
+fn find_all(tab: &mut Tab, needle: &[char]) -> Vec<(i64, u16)> {
+    let mut hits = Vec::new();
+    if needle.is_empty() {
+        return hits;
+    }
+    let screen = tab.parser.screen_mut();
+    let rows = screen.size().0.get();
+    screen.set_scrollback(usize::MAX);
+    let mut back = screen.scrollback();
+    let mut next = i64::MIN;
+    loop {
+        screen.set_scrollback(back);
+        for row in 0..rows {
+            let line = row as i64 - back as i64;
+            if line >= next {
+                hits.extend(matches(screen, row, needle).iter().map(|m| (line, m.0)));
+                next = line + 1;
+            }
+        }
+        if back == 0 {
+            break;
+        }
+        back = back.saturating_sub(rows as usize);
+    }
+    screen.set_scrollback(tab.scroll);
+    hits
+}
+
+/// Scroll so that a line is in view.
+fn show_line(tab: &mut Tab, line: i64) {
+    let rows = tab.parser.screen().size().0.get() as i64;
+    let row = line + tab.scroll as i64;
+    if (0..rows).contains(&row) {
+        return;
+    }
+    let screen = tab.parser.screen_mut();
+    screen.set_scrollback((rows / 2 - line).max(0) as usize);
+    tab.scroll = screen.scrollback();
+}
+
+fn mark_matches(
+    tab: &Tab,
+    needle: &[char],
+    at: Option<(i64, u16)>,
+    area: Rect,
+    buf: &mut ratatui::buffer::Buffer,
+) {
+    let screen = tab.parser.screen();
+    for row in 0..screen.size().0.get().min(area.height) {
+        for (from, to) in matches(screen, row, needle) {
+            let current = at == Some((row as i64 - tab.scroll as i64, from));
+            let color = if current { Color::Yellow } else { Color::Cyan };
+            for col in from..=to.min(area.width.saturating_sub(1)) {
+                if let Some(cell) = buf.cell_mut((area.x + col, area.y + row)) {
+                    cell.set_style(Style::new().bg(color).fg(Color::Black));
+                }
+            }
+        }
+    }
 }
 
 /// Show the selection in reverse video.
@@ -2046,13 +2743,26 @@ pub async fn link(tx: mpsc::UnboundedSender<AppEvent>) -> Option<crate::agent_li
     Some(guard)
 }
 
-/// Open the workspace from the command line.
-pub async fn open(store: Store, targets: Vec<String>) -> Result<()> {
+/// Open the workspace from the command line. Without targets, the tabs that
+/// were open last time come back, if `restore` is set.
+pub async fn open(store: Store, targets: Vec<String>, restore: bool) -> Result<()> {
     let mut initial = Vec::new();
+    let path = termirustin_core::paths::data_dir()?.join("workspace-tabs.json");
+    let mut last: Vec<String> = std::fs::read(&path)
+        .ok()
+        .and_then(|t| serde_json::from_slice(&t).ok())
+        .unwrap_or_default();
+    if targets.is_empty() && restore {
+        // One that was deleted in the meantime is no reason to stop.
+        initial.extend(last.iter().filter_map(|t| store.resolve(t).ok()));
+    } else {
+        last.clear();
+    }
     for t in &targets {
         initial.push(store.resolve(t).with_context(|| format!("resolving {t}"))?);
     }
     let mut ws = Workspace::new(store);
+    ws.remember = Some((path, last));
     let _link = link(ws.sender()).await;
     let mut terminal = ratatui::init();
     let result = ws.run(&mut terminal, initial).await;
@@ -2169,6 +2879,84 @@ mod tests {
             encode_key(&k(KeyCode::Char('é'), none), false).unwrap(),
             "é".as_bytes()
         );
+    }
+
+    fn tab(id: u64, rows: u16, cols: u16) -> Tab {
+        Tab {
+            id,
+            conn: Connection::new(format!("c{id}"), "h", "u"),
+            agent: None,
+            parser: vt100::Parser::new_with_callbacks(
+                nz(rows),
+                nz(cols),
+                SCROLLBACK,
+                Callbacks::default(),
+            ),
+            tx: mpsc::unbounded_channel().0,
+            recorder: None,
+            history: None,
+            capture: LineCapture::default(),
+            ended: None,
+            scroll: 0,
+            agent_shell: Default::default(),
+            zmodem: None,
+            zmodem_wait: None,
+            sel: None,
+            size: (cols, rows),
+            waiting: false,
+        }
+    }
+
+    #[test]
+    fn searches_scrollback() {
+        let mut t = tab(1, 4, 20);
+        for i in 0..50 {
+            let word = if i % 20 == 5 { "日 Error" } else { "fine" };
+            t.parser.process(format!("{i} {word}\r\n").as_bytes());
+        }
+        // Lines 47..49 and the prompt line are on screen: line n is n - 47.
+        let hits = find_all(&mut t, &needle("error"));
+        assert_eq!(hits, [(5 - 47, 5), (25 - 47, 6), (45 - 47, 6)]);
+        assert_eq!(t.parser.screen().scrollback(), 0, "the view stays");
+        show_line(&mut t, hits[0].0);
+        let row = (hits[0].0 + t.scroll as i64) as u16;
+        assert_eq!(matches(t.parser.screen(), row, &needle("ERROR")), [(5, 9)]);
+        assert!(find_all(&mut t, &needle("nothing")).is_empty());
+        assert!(find_all(&mut t, &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_view_follows_tabs() {
+        let mut ws = Workspace::new(Store::default());
+        ws.tabs = vec![tab(1, 24, 80), tab(2, 24, 80), tab(3, 24, 80)];
+        ws.toggle_split();
+        assert_eq!(ws.split, Some(([1, 2], 0)));
+        let backend = ratatui::backend::TestBackend::new(81, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| ws.draw(f)).unwrap();
+        assert_eq!((ws.tabs[0].size, ws.tabs[1].size), ((40, 10), (40, 10)));
+        assert_eq!(ws.tabs[2].size, (80, 24), "not shown, not resized");
+        // The other pane gets the focus, then shows another tab.
+        ws.active = 1;
+        ws.update_split();
+        assert_eq!(ws.split, Some(([1, 2], 1)));
+        ws.active = 2;
+        ws.update_split();
+        assert_eq!(ws.split, Some(([1, 3], 1)));
+        // A click goes to the pane it is in.
+        terminal.draw(|f| ws.draw(f)).unwrap();
+        ws.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(ws.active, 0);
+        ws.close_active();
+        ws.update_split();
+        assert_eq!(ws.split, None);
+        terminal.draw(|f| ws.draw(f)).unwrap();
+        assert_eq!(ws.tabs[ws.active].size, (81, 10));
     }
 
     #[test]

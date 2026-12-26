@@ -17,6 +17,7 @@ echo '@@netdev'; cat /proc/net/dev; \
 echo '@@uptime'; cat /proc/uptime; \
 echo '@@nproc'; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN; \
 echo '@@df'; df -Pk / | tail -n1; \
+echo '@@disks'; df -Pkl 2>/dev/null || df -Pk 2>/dev/null; \
 echo '@@hostname'; hostname; \
 echo '@@container'; if [ -f /.dockerenv ] || [ -f /run/.containerenv ] \
   || grep -qE '/(docker|lxc|kubepods|containerd|libpod)' /proc/1/cgroup 2>/dev/null \
@@ -100,6 +101,9 @@ pub struct Snapshot {
     pub uptime_secs: f64,
     pub disk_total_kb: u64,
     pub disk_used_kb: u64,
+    pub disk_avail_kb: u64,
+    /// Every real disk, the root one first.
+    pub disks: Vec<Disk>,
     /// Per interface that carries the server's own traffic, see
     /// [`counted_interfaces`].
     pub net: BTreeMap<String, NetCounters>,
@@ -191,7 +195,9 @@ impl Snapshot {
         if df.len() >= 4 {
             s.disk_total_kb = df[1].parse().unwrap_or(0);
             s.disk_used_kb = df[2].parse().unwrap_or(0);
+            s.disk_avail_kb = df[3].parse().unwrap_or(0);
         }
+        s.disks = parse_disks(get("disks"));
         s.hostname = get("hostname").trim().to_string();
         if get("container").trim() == "yes" {
             s.container = Cgroup::parse(get("cgroup"));
@@ -202,6 +208,60 @@ impl Snapshot {
     pub fn mem_used_kb(&self) -> u64 {
         self.mem_total_kb.saturating_sub(self.mem_available_kb)
     }
+}
+
+/// One mounted file system.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct Disk {
+    pub mount: String,
+    pub total_kb: u64,
+    pub used_kb: u64,
+    /// Of what users can fill, as `df` counts it.
+    pub percent: f64,
+}
+
+/// The disks in `df -Pk` output, without memory-backed and read-only image
+/// file systems. One that is mounted in several places is listed once.
+fn parse_disks(df: &str) -> Vec<Disk> {
+    const PSEUDO: [&str; 13] = [
+        "tmpfs", "devtmpfs", "udev", "none", "shm", "run", "dev", "overlay", "efivarfs", "rootfs",
+        "cgroup", "squashfs", "cgmfs",
+    ];
+    let mut found: Vec<(&str, Disk)> = Vec::new();
+    for line in df.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let [device, total, used, avail, _, mount @ ..] = f.as_slice() else {
+            continue;
+        };
+        let (Ok(total_kb), Ok(used_kb), Ok(avail_kb)) =
+            (total.parse(), used.parse::<u64>(), avail.parse::<u64>())
+        else {
+            continue; // the header, or a size `df` does not know
+        };
+        let mount = mount.join(" ");
+        let hidden = PSEUDO.contains(device)
+            || device.starts_with("/dev/loop")
+            || ["/proc", "/sys", "/dev", "/run", "/snap"]
+                .iter()
+                .any(|d| mount == *d || mount.starts_with(&format!("{d}/")));
+        if total_kb == 0 || mount.is_empty() || (hidden && mount != "/") {
+            continue;
+        }
+        let disk = Disk {
+            percent: pct(used_kb, used_kb + avail_kb),
+            mount,
+            total_kb,
+            used_kb,
+        };
+        match found.iter_mut().find(|(d, _)| d == device) {
+            Some((_, first)) if disk.mount.len() < first.mount.len() => *first = disk,
+            Some(_) => {}
+            None => found.push((device, disk)),
+        }
+    }
+    let mut disks: Vec<Disk> = found.into_iter().map(|(_, d)| d).collect();
+    disks.sort_by(|a, b| a.mount.cmp(&b.mount));
+    disks
 }
 
 /// The interfaces to add up for a server's traffic. Loopback is not traffic,
@@ -287,6 +347,7 @@ pub struct Metrics {
     pub disk_percent: f64,
     pub disk_used_kb: u64,
     pub disk_total_kb: u64,
+    pub disks: Vec<Disk>,
     pub load: [f64; 3],
     pub uptime_secs: f64,
     pub rx_bytes_per_sec: f64,
@@ -356,9 +417,10 @@ impl Metrics {
                 cur.swap_total_kb.saturating_sub(cur.swap_free_kb),
                 cur.swap_total_kb,
             ),
-            disk_percent: pct(cur.disk_used_kb, cur.disk_total_kb),
+            disk_percent: pct(cur.disk_used_kb, cur.disk_used_kb + cur.disk_avail_kb),
             disk_used_kb: cur.disk_used_kb,
             disk_total_kb: cur.disk_total_kb,
+            disks: cur.disks.clone(),
             load: cur.load,
             uptime_secs: cur.uptime_secs,
             rx_bytes_per_sec: rx_rate,
@@ -437,6 +499,22 @@ mod tests {
         assert!((m.disk_percent - 25.0).abs() < 1e-9);
         assert_eq!(m.rx_bytes_per_sec, 5_000.0);
         assert_eq!(m.tx_bytes_per_sec, 1_000.0);
+    }
+
+    #[test]
+    fn real_disks_only() {
+        let disks = parse_disks(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+             udev 100 0 100 0% /dev\ntmpfs 100 1 99 1% /run\n/dev/loop1 50 50 0 100% /snap/x/1\n\
+             /dev/sdb1 1000 900 50 95% /mnt/my data\n/dev/sda1 100 40 60 40% /\n\
+             /dev/sda1 100 40 60 40% /var/lib/docker\noverlay 100 40 60 40% /var/lib/docker/x\n\
+             tank/home 10 1 9 10% /home\n/dev/sr0 0 0 0 - /cd\n",
+        );
+        let names: Vec<_> = disks.iter().map(|d| d.mount.as_str()).collect();
+        assert_eq!(names, ["/", "/home", "/mnt/my data"]);
+        assert!((disks[2].percent - 94.7).abs() < 0.1);
+        // In a container the root is an overlay.
+        assert_eq!(parse_disks("overlay 100 40 60 40% /\n").len(), 1);
     }
 
     #[test]

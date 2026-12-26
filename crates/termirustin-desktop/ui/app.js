@@ -1361,6 +1361,46 @@ function toggleAi(force) {
   if (term.ai.open) setTimeout(() => term.ai.input.focus(), 0);
 }
 
+// ---------- agents asking before a destructive command ----------
+
+const approvals = { waiting: [], open: null };
+
+listen("agent-approval", (ev) => { approvals.waiting.push(ev.payload); nextApproval(); });
+listen("agent-approval-gone", (ev) => {
+  approvals.waiting = approvals.waiting.filter((a) => a.id !== ev.payload);
+  if (approvals.open && approvals.open.id === ev.payload) approvals.open.close();
+  toast("The agent gave up waiting for your approval.");
+});
+
+/** One question at a time. */
+function nextApproval() {
+  if (approvals.open || !approvals.waiting.length) return;
+  const { id, agent, connection, command, why } = approvals.waiting.shift();
+  // Nothing in the command may change how it looks here.
+  const shown = command.replace(/[^\P{C}\n]/gu, "␛");
+  const since = Date.now();
+  let approve = false;
+  const close = modal({
+    title: "Allow this command?",
+    wide: true,
+    careful: true,
+    body: h("div", {},
+      h("div", { class: "sub" }, `${agent} wants to run this on ${connection}. It ${why}.`),
+      h("pre", { class: "out", style: "white-space:pre-wrap;overflow-wrap:anywhere;max-height:50vh;overflow:auto" }, shown)),
+    buttons: [
+      { label: "Refuse" },
+      // A click meant for what was here before must not approve anything.
+      { label: "Run it", class: "primary", action: () => { if (Date.now() - since < 800) return false; approve = true; } },
+    ],
+    onClose: () => {
+      approvals.open = null;
+      invoke("answer_agent", { id, approve });
+      nextApproval();
+    },
+  });
+  approvals.open = { id, close };
+}
+
 // ---------- agents opening tabs ----------
 
 listen("agent-open", async (ev) => {

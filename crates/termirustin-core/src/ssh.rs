@@ -35,6 +35,44 @@ pub trait Prompter: Send + Sync {
     }
     /// Show a message from the server (e.g. 2FA instructions).
     fn message(&self, _text: &str) {}
+    /// Whether a password kept in the system's password store may be used.
+    fn saved_passwords(&self) -> bool {
+        true
+    }
+}
+
+/// The server, or the check of its host key, turned us away. Trying again
+/// without a person's help would only repeat that, and may get this computer
+/// blocked.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Refused(String);
+
+/// Whether an error from [`SshSession::connect`] is one a retry cannot fix.
+pub fn refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refused>().is_some()
+}
+
+/// For connecting without a person: answers nothing, and remembers whether
+/// it was asked. Saved passwords are used.
+#[derive(Default)]
+pub struct Unattended(AtomicBool);
+
+impl Unattended {
+    pub fn was_asked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl Prompter for Unattended {
+    fn secret(&self, _: &str) -> Option<String> {
+        self.0.store(true, Ordering::SeqCst);
+        None
+    }
+    fn confirm_host_key(&self, _: &str, _: u16, _: &str, _: &str) -> bool {
+        self.0.store(true, Ordering::SeqCst);
+        false
+    }
 }
 
 /// A prompter for non-interactive use (the Agent Bridge, scripts): it never
@@ -46,6 +84,9 @@ impl Prompter for NoPrompt {
         None
     }
     fn confirm_host_key(&self, _: &str, _: u16, _: &str, _: &str) -> bool {
+        false
+    }
+    fn saved_passwords(&self) -> bool {
         false
     }
 }
@@ -159,7 +200,20 @@ struct Handler {
     prompter: Arc<dyn Prompter>,
     /// Why the host key was refused, reported after the handshake fails.
     rejection: Arc<Mutex<Option<String>>>,
+    remotes: Remotes,
 }
+
+/// A port the server listens on for us, and where its connections go.
+struct RemoteRule {
+    bind: String,
+    port: u32,
+    host: String,
+    host_port: u16,
+    /// Dropped with the rule, which ends them.
+    open: tokio::task::JoinSet<()>,
+}
+
+type Remotes = Arc<Mutex<Vec<RemoteRule>>>;
 
 impl client::Handler for Handler {
     type Error = anyhow::Error;
@@ -184,6 +238,37 @@ impl client::Handler for Handler {
                 Ok(false)
             }
         }
+    }
+
+    /// Only for ports we asked for; others are refused by dropping `reply`.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        address: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let mut rules = self.remotes.lock().unwrap();
+        let exact = rules
+            .iter()
+            .position(|r| r.port == port && r.bind == address);
+        let Some(i) = exact.or_else(|| rules.iter().position(|r| r.port == port)) else {
+            return Ok(());
+        };
+        let rule = &mut rules[i];
+        while rule.open.try_join_next().is_some() {}
+        let target = (rule.host.clone(), rule.host_port);
+        rule.open.spawn(async move {
+            if let Ok(mut local) = tokio::net::TcpStream::connect(target).await {
+                let _ = local.set_nodelay(true);
+                reply.accept().await;
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut channel.into_stream()).await;
+            }
+        });
+        Ok(())
     }
 }
 
@@ -274,6 +359,7 @@ impl Drop for Running {
 /// An authenticated SSH connection.
 pub struct SshSession {
     handle: Handle<Handler>,
+    remotes: Remotes,
     /// Jump-host sessions that carry this one; kept alive as long as it is.
     _jumps: Vec<SshSession>,
     pub label: String,
@@ -327,8 +413,9 @@ impl SshSession {
         conn: &Connection,
         opts: &ConnectOptions,
         prompter: Arc<dyn Prompter>,
-    ) -> (Handler, Arc<Mutex<Option<String>>>) {
+    ) -> (Handler, Arc<Mutex<Option<String>>>, Remotes) {
         let rejection = Arc::new(Mutex::new(None));
+        let remotes = Remotes::default();
         (
             Handler {
                 host: conn.host.clone(),
@@ -337,8 +424,10 @@ impl SshSession {
                 policy: opts.host_key_policy,
                 prompter,
                 rejection: rejection.clone(),
+                remotes: remotes.clone(),
             },
             rejection,
+            remotes,
         )
     }
 
@@ -348,14 +437,14 @@ impl SshSession {
         prompter: Arc<dyn Prompter>,
     ) -> Result<Self> {
         let timed = TimedPrompter::new(prompter.clone());
-        let (handler, rejection) = Self::handler(conn, opts, timed.clone());
+        let (handler, rejection, remotes) = Self::handler(conn, opts, timed.clone());
         let fut = client::connect(Self::config(opts), (conn.host.as_str(), conn.port), handler);
         let handle = match timed.limit(opts.connect_timeout, fut).await {
             None => bail!("timed out connecting to {}", conn.destination()),
             Some(Err(e)) => return Err(explain(e, &rejection, conn)),
             Some(Ok(h)) => h,
         };
-        Self::finish(handle, conn, opts, prompter).await
+        Self::finish(handle, remotes, conn, opts, prompter).await
     }
 
     async fn connect_via(
@@ -388,18 +477,19 @@ impl SshSession {
                 )
             })?;
         let timed = TimedPrompter::new(prompter.clone());
-        let (handler, rejection) = Self::handler(conn, opts, timed.clone());
+        let (handler, rejection, remotes) = Self::handler(conn, opts, timed.clone());
         let fut = client::connect_stream(Self::config(opts), channel.into_stream(), handler);
         let handle = timed
             .limit(opts.connect_timeout, fut)
             .await
             .ok_or_else(late)?
             .map_err(|e| explain(e, &rejection, conn))?;
-        Self::finish(handle, conn, opts, prompter).await
+        Self::finish(handle, remotes, conn, opts, prompter).await
     }
 
     async fn finish(
         mut handle: Handle<Handler>,
+        remotes: Remotes,
         conn: &Connection,
         opts: &ConnectOptions,
         prompter: Arc<dyn Prompter>,
@@ -407,6 +497,7 @@ impl SshSession {
         authenticate(&mut handle, conn, opts, prompter.as_ref()).await?;
         Ok(Self {
             handle,
+            remotes,
             _jumps: Vec::new(),
             label: conn.destination(),
             route: Vec::new(),
@@ -420,6 +511,91 @@ impl SshSession {
         let channel = running.channel();
         channel.exec(true, command).await?;
         Ok(running.collect().await)
+    }
+
+    /// Run a command and pass its output on as it arrives; the second
+    /// argument is true for stderr. Returns the exit status. Dropping the
+    /// future stops the command on the server.
+    pub async fn exec_stream(
+        &self,
+        command: &str,
+        mut output: impl FnMut(&[u8], bool) -> std::io::Result<()>,
+    ) -> Result<Option<u32>> {
+        let mut running = Running(Some(self.handle.channel_open_session().await?));
+        let channel = running.channel();
+        channel.exec(true, command).await?;
+        let mut status = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => output(&data, false)?,
+                ChannelMsg::ExtendedData { data, ext: 1 } => output(&data, true)?,
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => {}
+            }
+        }
+        running.0 = None;
+        Ok(status)
+    }
+
+    /// Open a TCP connection from the server to `host:port`.
+    pub(crate) async fn open_tcp(
+        &self,
+        host: &str,
+        port: u16,
+        from: std::net::SocketAddr,
+    ) -> Result<russh::ChannelStream<client::Msg>> {
+        Ok(self
+            .handle
+            .channel_open_direct_tcpip(host, port as u32, from.ip().to_string(), from.port() as u32)
+            .await?
+            .into_stream())
+    }
+
+    /// Have the server listen for `forward`. Returns the port it uses.
+    pub(crate) async fn listen_remote(&self, forward: &crate::forward::Forward) -> Result<u16> {
+        // An empty address means every one (RFC 4254).
+        let bind = if forward.bind == "*" {
+            ""
+        } else {
+            &forward.bind
+        };
+        let port = self
+            .handle
+            .tcpip_forward(bind, forward.port as u32)
+            .await
+            .with_context(|| {
+                format!(
+                    "{} refused to listen on {}:{} (port in use, or AllowTcpForwarding is off)",
+                    self.label, forward.bind, forward.port
+                )
+            })?;
+        // The server only names a port that it chose itself.
+        let port = if forward.port != 0 {
+            forward.port
+        } else {
+            port as u16
+        };
+        self.remotes.lock().unwrap().push(RemoteRule {
+            bind: bind.to_string(),
+            port: port as u32,
+            host: forward.host.clone(),
+            host_port: forward.host_port,
+            open: Default::default(),
+        });
+        Ok(port)
+    }
+
+    pub(crate) async fn stop_remote(&self, forward: &crate::forward::Forward, port: u16) {
+        let bind = if forward.bind == "*" {
+            ""
+        } else {
+            &forward.bind
+        };
+        self.remotes
+            .lock()
+            .unwrap()
+            .retain(|r| r.port != port as u32 || r.bind != bind);
+        let _ = self.handle.cancel_tcpip_forward(bind, port as u32).await;
     }
 
     /// Run a command with a time limit; it is stopped when that passes.
@@ -501,7 +677,7 @@ fn explain(
     conn: &Connection,
 ) -> anyhow::Error {
     match rejection.lock().unwrap().take() {
-        Some(reason) => anyhow!(reason),
+        Some(reason) => Refused(reason).into(),
         None => e.context(format!("connecting to {}", conn.destination())),
     }
 }
@@ -653,6 +829,34 @@ async fn authenticate(
         return Err(e);
     }
 
+    let remember = conn.save_password && prompter.saved_passwords();
+    let lookup = conn.clone();
+    let mut saved = if remember
+        && (allows(&allowed, MethodKind::Password)
+            || allows(&allowed, MethodKind::KeyboardInteractive))
+    {
+        tokio::task::spawn_blocking(move || crate::secrets::get(&lookup)).await?
+    } else {
+        None
+    };
+    // A password that worked is stored; one that was already there is not.
+    let keep = |password: String| {
+        if remember && let Err(e) = crate::secrets::set(conn, &password) {
+            prompter.message(&format!("The password was not saved: {e:#}"));
+        }
+    };
+
+    if allows(&allowed, MethodKind::Password)
+        && let Some(password) = saved.take()
+        && record(
+            handle.authenticate_password(user, password).await?,
+            &mut allowed,
+        )
+    {
+        return Ok(());
+    }
+
+    let mut typed = None;
     if allows(&allowed, MethodKind::Password) {
         for attempt in 0..3 {
             let prompt = if attempt == 0 {
@@ -661,26 +865,45 @@ async fn authenticate(
                 format!("Wrong password for {}, try again: ", conn.destination())
             };
             let Some(password) = prompter.secret(&prompt) else {
-                bail!("authentication cancelled");
+                bail!(Refused("authentication cancelled".into()));
             };
             if record(
-                handle.authenticate_password(user, password).await?,
+                handle
+                    .authenticate_password(user, password.as_str())
+                    .await?,
                 &mut allowed,
             ) {
+                keep(password);
                 return Ok(());
             }
             if !allows(&allowed, MethodKind::Password) {
+                typed = Some(password);
                 break; // partial success: another factor is required
             }
         }
     }
 
     if allows(&allowed, MethodKind::KeyboardInteractive)
-        && keyboard_interactive(handle, user, prompter).await?
+        && keyboard_interactive(handle, user, prompter, saved, &mut typed).await?
     {
+        if let Some(password) = typed {
+            keep(password);
+        }
         return Ok(());
     }
-    bail!("authentication failed for {}", conn.destination())
+    bail!(Refused(format!(
+        "authentication failed for {}",
+        conn.destination()
+    )))
+}
+
+/// Whether a keyboard-interactive question is for the login password, and
+/// not for a one-time code.
+fn asks_password(prompt: &str) -> bool {
+    // PAM may put "(user@host) " in front.
+    let p = prompt.trim().to_lowercase();
+    let p = p.rsplit(')').next().unwrap_or(&p).trim();
+    p == "password:" || p.ends_with("'s password:")
 }
 
 /// Keyboard-interactive login: one-time codes, PAM prompts, 2FA.
@@ -688,6 +911,8 @@ async fn keyboard_interactive(
     handle: &mut Handle<Handler>,
     user: &str,
     prompter: &dyn Prompter,
+    mut saved: Option<String>,
+    typed: &mut Option<String>,
 ) -> Result<bool> {
     let mut reply = handle
         .authenticate_keyboard_interactive_start(user, None)
@@ -708,14 +933,24 @@ async fn keyboard_interactive(
                 }
                 let mut answers = Vec::with_capacity(prompts.len());
                 for p in prompts {
+                    let password = !p.echo && asks_password(&p.prompt);
+                    if password && let Some(s) = saved.take() {
+                        answers.push(s);
+                        continue;
+                    }
                     let answer = if p.echo {
                         prompter.text(&p.prompt)
                     } else {
                         prompter.secret(&p.prompt)
                     };
                     match answer {
-                        Some(a) => answers.push(a),
-                        None => bail!("authentication cancelled"),
+                        Some(a) => {
+                            if password {
+                                *typed = Some(a.clone());
+                            }
+                            answers.push(a);
+                        }
+                        None => bail!(Refused("authentication cancelled".into())),
                     }
                 }
                 reply = handle

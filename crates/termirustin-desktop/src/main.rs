@@ -68,6 +68,7 @@ fn main() {
             term::term_close,
             term::term_record,
             term::agent_open_failed,
+            term::answer_agent,
             tools::list_connections,
             tools::save_connection,
             tools::delete_connection,

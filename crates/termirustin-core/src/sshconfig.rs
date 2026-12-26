@@ -1,10 +1,10 @@
 //! Import hosts from an OpenSSH `~/.ssh/config` file.
 //!
 //! Only concrete `Host` entries become connections; wildcard blocks supply
-//! options to the hosts they match. `Include` and `Match` are not
-//! followed.
+//! options to the hosts they match. `Include` is followed as OpenSSH does it;
+//! `Match` blocks are ignored.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::paths::expand_tilde;
 use crate::profile::{Connection, default_user};
@@ -12,6 +12,8 @@ use crate::profile::{Connection, default_user};
 #[derive(Default, Clone, Debug)]
 struct Block {
     patterns: Vec<String>,
+    /// Patterns of the blocks whose `Include` led here; all must match too.
+    outer: Vec<Vec<String>>,
     host_name: Option<String>,
     user: Option<String>,
     port: Option<u16>,
@@ -19,11 +21,25 @@ struct Block {
     proxy_jump: Option<String>,
 }
 
-/// Parse the text of an ssh config file into connections.
+/// Parse the text of an ssh config file into connections. Relative `Include`
+/// paths start at `~/.ssh`.
 pub fn parse(text: &str) -> Vec<Connection> {
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut global = Block::default();
+    let dir = crate::paths::ssh_dir().unwrap_or_default();
+    let mut blocks = Vec::new();
+    read(text, &dir, 0, &[], &mut blocks);
+    connections(&blocks)
+}
 
+/// As in OpenSSH: files that include each other stop here.
+const MAX_DEPTH: usize = 16;
+
+fn read(text: &str, dir: &Path, depth: usize, outer: &[Vec<String>], blocks: &mut Vec<Block>) {
+    // Options before the first Host apply to every host.
+    blocks.push(Block {
+        patterns: vec!["*".into()],
+        outer: outer.to_vec(),
+        ..Default::default()
+    });
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -37,6 +53,7 @@ pub fn parse(text: &str) -> Vec<Connection> {
         if key == "host" {
             blocks.push(Block {
                 patterns: value.split_whitespace().map(unquote).collect(),
+                outer: outer.to_vec(),
                 ..Default::default()
             });
             continue;
@@ -49,7 +66,29 @@ pub fn parse(text: &str) -> Vec<Connection> {
             });
             continue;
         }
-        let target = blocks.last_mut().unwrap_or(&mut global);
+        if key == "include" {
+            let patterns = blocks.last().expect("never empty").patterns.clone();
+            let mut inside = outer.to_vec();
+            inside.push(patterns.clone());
+            if depth < MAX_DEPTH {
+                for file in words(value)
+                    .iter()
+                    .flat_map(|p| glob(&dir.join(expand_tilde(p))))
+                {
+                    if let Ok(text) = std::fs::read_to_string(file) {
+                        read(&text, dir, depth + 1, &inside, blocks);
+                    }
+                }
+            }
+            // What follows belongs to the block the Include is in.
+            blocks.push(Block {
+                patterns,
+                outer: outer.to_vec(),
+                ..Default::default()
+            });
+            continue;
+        }
+        let target = blocks.last_mut().expect("never empty");
         let value = unquote(value);
         // As in OpenSSH, the first value given for an option wins.
         match key.as_str() {
@@ -73,16 +112,71 @@ pub fn parse(text: &str) -> Vec<Connection> {
             _ => {}
         }
     }
+}
 
+/// Split at spaces, except inside double quotes.
+fn words(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in value.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => out.push(std::mem::take(&mut word)),
+            c => word.push(c),
+        }
+    }
+    out.push(word);
+    out.retain(|w| !w.is_empty());
+    out
+}
+
+/// The files a path with `*` and `?` stands for, sorted.
+fn glob(pattern: &Path) -> Vec<PathBuf> {
+    let mut found = vec![PathBuf::new()];
+    for part in pattern.components() {
+        let name = part.as_os_str().to_string_lossy();
+        if !name.contains(['*', '?']) {
+            found.iter_mut().for_each(|p| p.push(part));
+            continue;
+        }
+        let want: Vec<char> = name.chars().collect();
+        found = found
+            .iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flat_map(|entries| entries.flatten())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                (name.starts_with('.') || !n.starts_with('.'))
+                    && wildcard(&want, &n.chars().collect::<Vec<_>>())
+            })
+            .map(|e| e.path())
+            .collect();
+    }
+    found.retain(|p| p.is_file());
+    found.sort();
+    found
+}
+
+fn connections(blocks: &[Block]) -> Vec<Connection> {
     let mut out: Vec<Connection> = Vec::new();
-    for alias in blocks.iter().flat_map(|b| &b.patterns) {
-        if is_pattern(alias) || out.iter().any(|c| c.name == *alias) {
+    for (block, alias) in blocks
+        .iter()
+        .flat_map(|b| b.patterns.iter().map(move |p| (b, p)))
+    {
+        if is_pattern(alias)
+            || out.iter().any(|c| c.name == *alias)
+            || !block.outer.iter().all(|p| applies(p, alias))
+        {
             continue;
         }
         // As in OpenSSH: every matching block applies, in file order, and
         // the first value given for an option wins.
-        let mut eff = global.clone();
-        for b in blocks.iter().filter(|b| applies(&b.patterns, alias)) {
+        let mut eff = Block::default();
+        for b in blocks
+            .iter()
+            .filter(|b| applies(&b.patterns, alias) && b.outer.iter().all(|p| applies(p, alias)))
+        {
             merge(&mut eff, b);
         }
         let host = match &eff.host_name {
@@ -258,6 +352,50 @@ Host *
         assert_eq!(db.user, "fallback");
         assert_eq!(db.proxy_jump.as_deref(), Some("bastion"));
         assert_eq!(db.port, 22);
+    }
+
+    #[test]
+    fn follows_includes() {
+        let dir = std::env::temp_dir().join(format!("trs-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("conf.d")).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        write(
+            "conf.d/b",
+            "Host two\n HostName 2.test\nHost *\n User late\n",
+        );
+        write("conf.d/a", "Port 7\nHost one\n HostName 1.test\n");
+        write("conf.d/.hidden", "Host no\n");
+        // Inside a block: only for hosts that block matches.
+        write(
+            "inner",
+            "User inner\nHost web\n Port 9\nHost other\n Port 10\n",
+        );
+        write("loop", "Include loop\nHost end\n");
+        let mut blocks = Vec::new();
+        read(
+            "Include conf.d/* missing\nHost web\n Include \"inner\"\n HostName w.test\n\
+             Host last\nInclude loop\n",
+            &dir,
+            0,
+            &[],
+            &mut blocks,
+        );
+        let got: Vec<_> = connections(&blocks)
+            .into_iter()
+            .map(|c| (c.name, c.host, c.user, c.port))
+            .collect();
+        let want = [
+            ("one", "1.test", "late", 7),
+            ("two", "2.test", "late", 7),
+            ("web", "w.test", "late", 7),
+            ("last", "last", "late", 7),
+        ];
+        assert_eq!(
+            got,
+            want.map(|(n, h, u, p)| (n.to_string(), h.to_string(), u.to_string(), p))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
