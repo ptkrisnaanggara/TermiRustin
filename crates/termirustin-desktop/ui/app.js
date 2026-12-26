@@ -213,7 +213,8 @@ const monoFont = () => getComputedStyle(document.documentElement).getPropertyVal
 
 // ---------- modal sheets ----------
 
-function modal({ title, body, buttons = [], wide = false, onClose }) {
+/** `careful`: Enter never picks the primary button by itself, and the first button (Cancel) has the focus. */
+function modal({ title, body, buttons = [], wide = false, careful = false, onClose }) {
   const back = h("div", { class: "modal-back" });
   const box = h("div", { class: "modal" + (wide ? " wide" : ""), role: "dialog" });
   const close = (value) => {
@@ -245,6 +246,9 @@ function modal({ title, body, buttons = [], wide = false, onClose }) {
     // Only the topmost dialog reacts to keys.
     if ($("#modal-root").lastElementChild !== back) return;
     if (e.key === "Escape") { e.stopPropagation(); close(undefined); }
+    // Enter on a focused button of this dialog presses that button.
+    if (e.key === "Enter" && e.target.tagName === "BUTTON" && box.contains(e.target)) return;
+    if (e.key === "Enter" && careful) { e.preventDefault(); e.stopPropagation(); return; }
     if (e.key === "Enter" && !e.shiftKey && e.target.tagName !== "TEXTAREA") {
       const primary = footer.querySelector("button.primary");
       if (primary) { e.preventDefault(); e.stopPropagation(); primary.click(); }
@@ -252,7 +256,7 @@ function modal({ title, body, buttons = [], wide = false, onClose }) {
   };
   document.addEventListener("keydown", onKey, true);
   $("#modal-root").append(back);
-  const first = box.querySelector("input, textarea, select");
+  const first = careful ? footer.querySelector("button") : box.querySelector("input, textarea, select");
   if (first) setTimeout(() => first.focus(), 0);
   return close;
 }
@@ -325,6 +329,7 @@ listen("prompt", (ev) => {
   if (kind === "hostkey") {
     modal({
       title: "Unknown host",
+      careful: true,
       body: h("div", {}, h("div", { class: "sub" }, "Check this fingerprint with the server's administrator before trusting it."), h("pre", { class: "fingerprint" }, message)),
       buttons: [
         { label: "Cancel", action: () => answer(null) },
@@ -766,7 +771,10 @@ const detail = {
     this.busy = false;
   },
   async loadQuota() {
-    try { this.quota = await call("quota_status", { name: this.name }); } catch (_) { this.quota = null; }
+    const name = this.name;
+    let quota = null;
+    try { quota = await call("quota_status", { name }); } catch (_) {}
+    if (name === this.name) this.quota = quota;
   },
 };
 
@@ -931,7 +939,13 @@ function editConnection(c) {
         await call("save_connection", { form, original: c ? c.name : null });
         const q = parseFloat(fields.quota.value);
         await call("set_quota", { name: form.name.trim(), limitGb: q > 0 ? q : null, resetDay: parseInt(fields.reset.value, 10) || 1 });
-        if (c && c.name !== form.name.trim() && state.specs[c.name]) { saveSpecs(form.name.trim(), state.specs[c.name]); }
+        if (c && c.name !== form.name.trim()) {
+          const name = form.name.trim();
+          if (state.specs[c.name]) saveSpecs(name, state.specs[c.name]);
+          for (const t of terms()) if (t.conn === c.name) { t.conn = name; t.title = name; }
+          files.byConn.delete(c.name);
+          renderTabs();
+        }
         await syncConnected(); // another host or user means a new connection
         state.selected = form.name.trim();
         localStorage.setItem("trs.selected", state.selected);
@@ -1093,8 +1107,8 @@ async function openTerminal(name, opts = {}) {
     tb("Paste", "clipboard", "V", () => pasteInto(tab)),
     recBtn,
     h("span", { class: "spacer" }),
-    tb("Files", "folder", "", () => { select(name); go("files"); }),
-    tb("Monitor", "activity", "", () => { select(name); go("connections"); }));
+    tb("Files", "folder", "", () => { select(tab.conn); go("files"); }),
+    tb("Monitor", "activity", "", () => { select(tab.conn); go("connections"); }));
   const pane = h("div", { class: "term-pane" }, toolbar, wrap);
   term.area.insertBefore(pane, term.ai.el);
   const xt = new Terminal({
@@ -1160,6 +1174,12 @@ async function openTerminal(name, opts = {}) {
       tab.term.focus();
       return;
     }
+    if (ev.stage === "offer") {
+      const yes = await dialog.ask(`${tab.conn} wants to send you files (sz). Save them in ${ev.text}?\n\nDecline if you did not start this.`, { title: "Receive files", kind: "warning" });
+      call("term_zmodem", { id: tab.termId, files: yes ? [] : null, cancel: false }).catch((e) => toast(e.message, "bad"));
+      tab.term.focus();
+      return;
+    }
     if (ev.stage === "done") {
       if (zbar) { zbar.remove(); zbar = null; }
       toast(ev.text, ev.ok ? "ok" : "bad");
@@ -1179,7 +1199,7 @@ async function openTerminal(name, opts = {}) {
     renderTabs();
     wrap.append(h("div", { class: "ended-bar" },
       icon("power"), `Session ended${code !== null && code !== undefined ? ` (exit ${code})` : ""}.`, h("span", { class: "spacer" }),
-      h("button", { class: "primary small", onclick: () => { closeTab(tab.id); openTerminal(name, opts); } }, "Reconnect"),
+      h("button", { class: "primary small", onclick: () => { closeTab(tab.id); openTerminal(tab.conn, opts); } }, "Reconnect"),
       h("button", { class: "small", onclick: () => closeTab(tab.id) }, "Close tab")));
   };
 
@@ -1509,14 +1529,17 @@ function buildFiles(name) {
     try { text = await call("remote_read_text", { name, path }); } catch (err) { toast(err.message, "bad"); return; }
     const area = h("textarea", { class: "editor", spellcheck: "false" });
     area.value = text;
+    // A text box turns Windows line ends (CRLF) into LF: put them back when saving.
+    const shown = area.value;
+    const crlf = /\r\n/.test(text) && !/(^|[^\r])\n/.test(text);
     area.addEventListener("keydown", (ev) => {
       if (ev.key === "Tab") { ev.preventDefault(); const s = area.selectionStart; area.setRangeText("\t", s, area.selectionEnd, "end"); }
     });
     modal({
       title: `${name}:${path}`, wide: true, body: area,
       buttons: [{ label: "Cancel" }, { label: "Save to server", class: "primary", action: async () => {
-        if (area.value === text) return;
-        await call("remote_write_text", { name, path, content: area.value });
+        if (area.value === shown) return;
+        await call("remote_write_text", { name, path, content: crlf ? area.value.replace(/\n/g, "\r\n") : area.value });
         toast(`Saved ${path}`, "ok");
         await load(p, p.path);
       } }],

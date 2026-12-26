@@ -10,12 +10,48 @@ mod providers;
 mod term;
 mod tools;
 
+use std::sync::atomic::Ordering;
+
+use tauri::{Manager, RunEvent, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .manage(term::AppState::default())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle().clone();
+                let open = term::live_terminals(&app);
+                if open == 0 {
+                    return;
+                }
+                api.prevent_close();
+                let state = app.state::<term::AppState>();
+                if state.asking_to_quit.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let plural = if open == 1 { "" } else { "s" };
+                let handle = app.clone();
+                app.dialog()
+                    .message(format!("{open} open terminal{plural} will end."))
+                    .title("Quit TermiRustin?")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        "Quit".into(),
+                        "Cancel".into(),
+                    ))
+                    .show(move |quit| {
+                        let state = handle.state::<term::AppState>();
+                        state.asking_to_quit.store(false, Ordering::SeqCst);
+                        if quit {
+                            handle.exit(0);
+                        }
+                    });
+            }
+        })
         .setup(|app| {
             term::start_agent_link(app.handle().clone());
             Ok(())
@@ -89,6 +125,11 @@ fn main() {
             tools::skill_remove,
             tools::skill_license,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running TermiRustin");
+        .build(tauri::generate_context!())
+        .expect("error while running TermiRustin")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                term::finish_recordings(app);
+            }
+        });
 }

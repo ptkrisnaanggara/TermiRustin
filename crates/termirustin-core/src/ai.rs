@@ -166,6 +166,24 @@ pub fn clean_command(reply: &str) -> String {
         .join("\n")
 }
 
+/// The part of a suggestion to put at the prompt: without the comments around
+/// it, but with its line breaks, which loops and here-documents need.
+pub fn insert_text(cmd: &str) -> String {
+    let comment = |l: &&str| l.trim_start().starts_with('#');
+    if cmd.contains("<<") {
+        // Lines starting with # may belong to the here-document.
+        return cmd
+            .lines()
+            .skip_while(comment)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    cmd.lines()
+        .filter(|l| !comment(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Whether a suggestion was flagged as destructive.
 pub fn is_dangerous(cmd: &str) -> bool {
     cmd.lines().any(|l| l.trim_start().starts_with("# DANGER"))
@@ -182,5 +200,10 @@ mod tests {
         let d = clean_command("# DANGER: deletes files\nrm -rf /tmp/x");
         assert!(is_dangerous(&d));
         assert!(!is_dangerous("ls"));
+        assert_eq!(insert_text(&d), "rm -rf /tmp/x");
+        let l = "for f in *; do\n  gzip \"$f\"\ndone";
+        assert_eq!(insert_text(&format!("# all\n{l}")), l);
+        let h = "cat > a <<E\n# keep\nE";
+        assert_eq!(insert_text(&format!("# DANGER: x\n{h}")), h);
     }
 }

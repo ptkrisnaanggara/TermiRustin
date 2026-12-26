@@ -67,7 +67,10 @@ pub fn append(path: &Path, entry: &Entry) -> Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
-    writeln!(f, "{}", serde_json::to_string(entry)?)?;
+    // One write, so entries written at the same time do not mix.
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    f.write_all(line.as_bytes())?;
     Ok(())
 }
 

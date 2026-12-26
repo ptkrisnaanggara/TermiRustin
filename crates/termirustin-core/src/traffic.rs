@@ -73,7 +73,8 @@ pub fn next_reset(start: NaiveDate, reset_day: u8) -> NaiveDate {
     clamp_day(next.year(), next.month(), reset_day)
 }
 
-/// Sum vnstat's daily totals (all interfaces) from `since` on.
+/// Sum vnstat's daily totals from `since` on, over the interfaces in
+/// [`crate::monitor::counted_interfaces`].
 /// Returns (rx, tx) in bytes.
 pub fn vnstat_usage(json: &str, since: NaiveDate) -> Result<(u64, u64)> {
     let v: serde_json::Value =
@@ -84,7 +85,12 @@ pub fn vnstat_usage(json: &str, since: NaiveDate) -> Result<(u64, u64)> {
         .and_then(|x| x.as_array())
         .context("no interfaces in vnstat output")?;
     let (mut rx, mut tx) = (0u64, 0u64);
-    for iface in ifaces {
+    let name = |iface: &serde_json::Value| {
+        let n = iface.get("name").or_else(|| iface.get("id"));
+        n.and_then(|n| n.as_str()).unwrap_or("").to_string()
+    };
+    let counted = crate::monitor::counted_interfaces(&ifaces.iter().map(name).collect::<Vec<_>>());
+    for iface in ifaces.iter().filter(|i| counted.contains(&name(i))) {
         let days = if v1 {
             iface.pointer("/traffic/days")
         } else {
@@ -174,6 +180,7 @@ mod tests {
             {"date":{"year":2026,"month":11,"day":30},"rx":5000000000,"tx":1000000000},
             {"date":{"year":2026,"month":12,"day":1},"rx":2000000000,"tx":1000000000},
             {"date":{"year":2026,"month":12,"day":10},"rx":3000000000,"tx":4000000000}]}},
+          {"name":"docker0","traffic":{"day":[{"date":{"year":2026,"month":12,"day":2},"rx":999,"tx":999}]}},
           {"name":"eth1","traffic":{"day":[{"date":{"year":2026,"month":12,"day":2},"rx":10,"tx":20}]}}]}"#;
         let (rx, tx) = vnstat_usage(json, d(2026, 12, 1)).unwrap();
         assert_eq!((rx, tx), (5_000_000_010, 5_000_000_020));

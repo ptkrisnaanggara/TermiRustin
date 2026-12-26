@@ -13,6 +13,7 @@
 //! else on screen. The markers are built at run time, so the echo of the
 //! typed line never matches them.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -56,17 +57,28 @@ impl Request {
         });
     }
 
+    /// Nobody waits for the answer any more.
+    fn abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
+
     /// The bytes to type into the shell, and the state that collects the
     /// result.
-    pub fn start(self) -> (Vec<u8>, Pending) {
+    fn start(self, fish: bool) -> (Vec<u8>, Pending) {
         let marker = format!("TRZ{}", crypto::to_hex(&crypto::random::<6>()));
         // One line, so the shell echoes nothing between the markers; `eval`
         // keeps multi-line commands and `cd` working as typed. A leading
         // space keeps the line out of most shells' history. The end marker
         // starts on a new line even if the output does not end with one.
+        let command = self.command.trim_end();
+        let (cmd, status) = if fish {
+            let quoted = command.replace('\\', "\\\\").replace('\'', "\\'");
+            (format!("'{quoted}'"), "$status")
+        } else {
+            (crate::keys::shell_quote(command), "$?")
+        };
         let line = format!(
-            " printf '%s_B\\n' {marker}; eval {cmd}; printf '\\n%s_E%d\\n' {marker} $?\n",
-            cmd = crate::keys::shell_quote(self.command.trim_end())
+            " printf '%s_B\\n' {marker}; eval {cmd}; printf '\\n%s_E%d\\n' {marker} {status}\n"
         );
         (
             line.replace('\n', "\r").into_bytes(),
@@ -83,7 +95,100 @@ impl Request {
     }
 }
 
-pub struct Pending {
+/// The agent's side of a tab: types one command at a time into its shell and
+/// collects the results. What the methods return is to be sent to the shell.
+#[derive(Default)]
+pub struct AgentShell {
+    waiting: VecDeque<Request>,
+    probe: Option<Probe>,
+    /// The command being run (at most one).
+    running: Vec<Pending>,
+    /// Whether the shell is fish, whose syntax differs; None until asked.
+    fish: Option<bool>,
+}
+
+/// Asks the shell what it is, before the first command.
+struct Probe {
+    marker: String,
+    buf: Vec<u8>,
+    request: Request,
+}
+
+impl AgentShell {
+    /// A command is running, or never finished: a new one would be typed into
+    /// whatever program is in front.
+    pub fn busy(&self) -> bool {
+        self.probe.is_some() || !self.running.is_empty()
+    }
+
+    /// Run a command, after those already waiting.
+    pub fn run(&mut self, request: Request) -> Vec<u8> {
+        self.waiting.push_back(request);
+        self.next()
+    }
+
+    fn next(&mut self) -> Vec<u8> {
+        while !self.busy()
+            && let Some(request) = self.waiting.pop_front()
+        {
+            if request.abandoned() {
+                continue;
+            }
+            let Some(fish) = self.fish else {
+                let id = crypto::to_hex(&crypto::random::<6>());
+                // The quote keeps the echo of this line from matching.
+                let line = format!(" echo TRZ{id}_S\"[$FISH_VERSION]\"\r");
+                self.probe = Some(Probe {
+                    marker: format!("TRZ{id}_S["),
+                    buf: Vec::new(),
+                    request,
+                });
+                return line.into_bytes();
+            };
+            let (bytes, pending) = request.start(fish);
+            self.running.push(pending);
+            return bytes;
+        }
+        Vec::new()
+    }
+
+    /// Shell output.
+    pub fn output(&mut self, data: &[u8]) -> Vec<u8> {
+        if let Some(p) = &mut self.probe {
+            p.buf.extend_from_slice(data);
+            let answer = find_line(&p.buf, 0, p.marker.as_bytes()).and_then(|at| {
+                let version = &p.buf[at + p.marker.len()..];
+                version.iter().position(|b| *b == b']')
+            });
+            let Some(length) = answer else {
+                drop_front(&mut p.buf, 64 * 1024);
+                return Vec::new();
+            };
+            self.fish = Some(length > 0);
+            if let Some(p) = self.probe.take() {
+                self.waiting.push_front(p.request);
+            }
+        } else if self.running.is_empty() {
+            return Vec::new();
+        } else {
+            on_output(&mut self.running, data);
+        }
+        self.next()
+    }
+
+    /// The tab closed: fail every waiting command.
+    pub fn closed(&mut self) {
+        on_closed(&mut self.running);
+        let probed = self.probe.take().map(|p| p.request);
+        for request in probed.into_iter().chain(self.waiting.drain(..)) {
+            request.fail(CLOSED.into());
+        }
+    }
+}
+
+const CLOSED: &str = "the workspace tab was closed before the command finished";
+
+struct Pending {
     begin: String,
     end: String,
     reply: Option<oneshot::Sender<Reply>>,
@@ -184,7 +289,7 @@ fn truncate(s: String, already: bool) -> String {
 }
 
 /// Pass shell output to the agent commands waiting in a tab.
-pub fn on_output(pending: &mut Vec<Pending>, data: &[u8]) {
+fn on_output(pending: &mut Vec<Pending>, data: &[u8]) {
     let mut data = data.to_vec();
     while let Some(first) = pending.first_mut() {
         match first.feed(&data) {
@@ -197,12 +302,11 @@ pub fn on_output(pending: &mut Vec<Pending>, data: &[u8]) {
     }
 }
 
-/// The tab closed: fail every waiting command.
-pub fn on_closed(pending: &mut Vec<Pending>) {
+fn on_closed(pending: &mut Vec<Pending>) {
     for mut p in pending.drain(..) {
         if let Some(reply) = p.reply.take() {
             let _ = reply.send(Reply {
-                error: Some("the workspace tab was closed before the command finished".into()),
+                error: Some(CLOSED.into()),
                 ..Reply::default()
             });
         }
@@ -215,9 +319,9 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<()> {
     let (read, mut write) = tokio::io::split(stream);
     let mut line = String::new();
-    BufReader::new(read.take(64 * 1024))
-        .read_line(&mut line)
-        .await?;
+    let mut reader = BufReader::new(read.take(1024 * 1024));
+    reader.read_line(&mut line).await?;
+    let mut read = reader.into_inner().into_inner();
     let wire: WireRequest = serde_json::from_str(&line).context("bad request")?;
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(Request {
@@ -227,10 +331,16 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         reply: reply_tx,
     })
     .map_err(|_| anyhow::anyhow!("workspace closed"))?;
-    let reply = reply_rx.await.unwrap_or_else(|_| Reply {
-        error: Some("the workspace closed".into()),
-        ..Reply::default()
-    });
+    let mut more = [0u8; 1];
+    let reply = tokio::select! {
+        reply = reply_rx => reply.unwrap_or_else(|_| Reply {
+            error: Some("the workspace closed".into()),
+            ..Reply::default()
+        }),
+        // The bridge hung up (time limit, cancelled): dropping the channel
+        // keeps a command that is still waiting from being run later.
+        _ = read.read(&mut more) => return Ok(()),
+    };
     let mut out = serde_json::to_vec(&reply)?;
     out.push(b'\n');
     write.write_all(&out).await?;
@@ -394,7 +504,7 @@ mod tests {
             command: "ls /".into(),
             reply: tx,
         }
-        .start();
+        .start(false);
         (bytes, p, rx)
     }
 
@@ -466,6 +576,49 @@ mod tests {
         assert!(r.output.starts_with("[… output truncated"));
         assert!(r.output.ends_with("last"));
         assert!(r.output.len() < MAX_OUTPUT + 100);
+    }
+
+    fn request(command: &str) -> (Request, oneshot::Receiver<Reply>) {
+        let (reply, rx) = oneshot::channel();
+        let request = Request {
+            agent: "a".into(),
+            connection: "c".into(),
+            command: command.into(),
+            reply,
+        };
+        (request, rx)
+    }
+
+    /// The marker in a line typed by [`AgentShell`].
+    fn marker(typed: &[u8]) -> String {
+        let s = String::from_utf8_lossy(typed);
+        s[s.find("TRZ").unwrap()..][..15].to_string()
+    }
+
+    #[test]
+    fn one_command_at_a_time() {
+        for (version, status) in [("", "$?"), ("3.7.0", "$status")] {
+            let mut sh = AgentShell::default();
+            let (first, mut rx1) = request("echo it\\'s");
+            let (second, rx2) = request("never");
+            let (third, _rx3) = request("ls");
+            let probe = sh.run(first);
+            assert!(sh.busy());
+            assert!(sh.run(second).is_empty() && sh.run(third).is_empty());
+            let echo = String::from_utf8_lossy(&probe).replace('\r', "\r\n");
+            assert!(sh.output(format!("$ {echo}").as_bytes()).is_empty());
+            let m = marker(&probe);
+            let typed = sh.output(format!("{m}_S[{version}]\r\n").as_bytes());
+            assert!(String::from_utf8_lossy(&typed).trim_end().ends_with(status));
+            assert!(sh.output(b"still running").is_empty());
+            drop(rx2); // the bridge gave up on the second one
+            let m = marker(&typed);
+            let next = sh.output(format!("\r\n{m}_B\r\nit's\r\n{m}_E0\r\n").as_bytes());
+            assert_eq!(rx1.try_recv().unwrap().output, "it's");
+            assert!(String::from_utf8_lossy(&next).contains("eval 'ls'"));
+            sh.closed();
+            assert!(!sh.busy());
+        }
     }
 
     #[test]

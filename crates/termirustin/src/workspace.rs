@@ -86,12 +86,13 @@ struct Tab {
     /// `Some(exit status)` once the shell has ended.
     ended: Option<Option<u32>>,
     scroll: usize,
-    /// Agent commands waiting for their output: (marker, reply channel, output so far).
-    pending_agent: Vec<crate::agent_link::Pending>,
+    /// Runs the agent's commands in this tab.
+    agent_shell: crate::agent_link::AgentShell,
     /// A running rz/sz transfer: output goes to it instead of the screen.
     zmodem: Option<crate::zmodem::Transfer>,
-    /// Output held back while asking which file to send.
-    zmodem_wait: Option<Vec<u8>>,
+    /// Output held back while asking which file to send, or whether to
+    /// receive what the server offers.
+    zmodem_wait: Option<(crate::zmodem::Direction, Vec<u8>)>,
     /// Text selected with the mouse.
     sel: Option<Selection>,
 }
@@ -185,6 +186,8 @@ enum Overlay {
         danger: bool,
     },
     ConfirmQuit,
+    /// The server of this tab wants to send files (sz).
+    ConfirmReceive(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -316,16 +319,18 @@ impl Workspace {
                 }
                 Action::Reconnect(index) => {
                     drop(events);
-                    let conn = self.tabs[index].conn.clone();
-                    self.sessions.remove(&conn.name);
-                    let old = self.tabs.remove(index);
-                    self.active = index.min(self.tabs.len());
-                    self.open_tab(terminal, conn, old.agent).await;
-                    // Put the new tab where the old one was.
-                    if let Some(new) = self.tabs.pop() {
-                        self.tabs.insert(index, new);
-                        self.active = index;
+                    let (conn, agent) = {
+                        let old = &self.tabs[index];
+                        (old.conn.clone(), old.agent.clone())
+                    };
+                    // Put the new tab where the old one was. If connecting
+                    // fails, the old one stays, to try again.
+                    if self.open_tab(terminal, conn, agent).await.is_some()
+                        && let Some(new) = self.tabs.pop()
+                    {
+                        self.tabs[index] = new;
                     }
+                    self.active = index;
                     events = EventStream::new();
                 }
                 Action::Monitor => {
@@ -424,7 +429,7 @@ impl Workspace {
             capture: LineCapture::default(),
             ended: None,
             scroll: 0,
-            pending_agent: Vec::new(),
+            agent_shell: Default::default(),
             zmodem: None,
             zmodem_wait: None,
             sel: None,
@@ -452,7 +457,7 @@ impl Workspace {
                     Some(_) => crate::zmodem::after_transfer(&data).to_vec(),
                     None => data,
                 };
-                if let Some(held) = tab.zmodem_wait.as_mut() {
+                if let Some((_, held)) = tab.zmodem_wait.as_mut() {
                     held.extend_from_slice(&data);
                     return;
                 }
@@ -472,13 +477,25 @@ impl Workspace {
                     self.status = format!("recording stopped: {e:#}");
                     tab.recorder = None;
                 }
-                crate::agent_link::on_output(&mut tab.pending_agent, &data);
+                let typed = tab.agent_shell.output(&data);
+                if !typed.is_empty() {
+                    tab.send(typed);
+                }
                 match zmodem {
+                    Some((direction, rest)) if self.overlay.is_some() => {
+                        // Another question is open: this one cannot be asked.
+                        tab.zmodem_wait = Some((direction, rest));
+                        self.cancel_zmodem_wait(id);
+                        self.status = "rz/sz was turned down while another dialog was open; \
+                                       run it again."
+                            .into();
+                    }
                     Some((crate::zmodem::Direction::Receive, rest)) => {
-                        self.start_transfer(i, crate::zmodem::Direction::Receive, Vec::new(), rest)
+                        tab.zmodem_wait = Some((crate::zmodem::Direction::Receive, rest));
+                        self.overlay = Some(Overlay::ConfirmReceive(id));
                     }
                     Some((crate::zmodem::Direction::Send, rest)) => {
-                        tab.zmodem_wait = Some(rest);
+                        tab.zmodem_wait = Some((crate::zmodem::Direction::Send, rest));
                         self.overlay = Some(Overlay::Input {
                             kind: InputKind::ZmodemSend(id),
                             title: "rz on the server: local file to send (Esc cancels)".into(),
@@ -518,7 +535,7 @@ impl Workspace {
                         Err(e) => self.status = format!("recording: {e:#}"),
                     }
                 }
-                crate::agent_link::on_closed(&mut tab.pending_agent);
+                tab.agent_shell.closed();
             }
             AppEvent::Ai(id, kind, result) => {
                 if !matches!(self.overlay, Some(Overlay::Busy(_))) {
@@ -545,16 +562,12 @@ impl Workspace {
                     },
                     (AiKind::Suggest, Ok(cmd)) => {
                         let danger = ai::is_dangerous(&cmd);
-                        let runnable: Vec<&str> = cmd
-                            .lines()
-                            .filter(|l| !l.trim_start().starts_with('#'))
-                            .collect();
                         Overlay::Text {
                             title: "Suggested command — Enter inserts it (not run), Esc cancels"
                                 .into(),
                             body: cmd.clone(),
                             scroll: 0,
-                            insert: Some(runnable.join(" && ")),
+                            insert: Some(ai::insert_text(&cmd)),
                             danger,
                         }
                     }
@@ -581,13 +594,15 @@ impl Workspace {
             req.fail(msg);
             return;
         }
-        // Reuse the agent's tab for this connection, or open one.
+        // Reuse the agent's tab for this connection, or open one. Not a tab
+        // whose last command is still running: it would read this one as input.
         let existing = self.tabs.iter().position(|t| {
             t.conn.name == req.connection
                 // Not a tab still on the server the profile used to name.
                 && t.conn.destination() == conn.destination()
                 && t.agent.as_deref() == Some(req.agent.as_str())
                 && t.ended.is_none()
+                && !t.agent_shell.busy()
         });
         let index = match existing {
             Some(i) => i,
@@ -613,9 +628,8 @@ impl Workspace {
             index + 1,
             req.command
         );
-        let (bytes, pending) = req.start();
-        tab.pending_agent.push(pending);
-        tab.send(bytes);
+        let typed = tab.agent_shell.run(req);
+        tab.send(typed);
     }
 
     fn on_event(&mut self, ev: Event) -> Action {
@@ -962,7 +976,7 @@ impl Workspace {
         if let Some(rec) = tab.recorder.take() {
             let _ = rec.finish();
         }
-        crate::agent_link::on_closed(&mut tab.pending_agent);
+        tab.agent_shell.closed();
         // Drop connections no tab uses any more.
         let name = tab.conn.name.clone();
         if !self.tabs.iter().any(|t| t.conn.name == name) {
@@ -1068,10 +1082,13 @@ impl Workspace {
             return Action::None;
         };
         if key.code == KeyCode::Esc {
-            if let Some(Overlay::Input {
-                kind: InputKind::ZmodemSend(id),
-                ..
-            }) = self.overlay.take()
+            if let Some(
+                Overlay::Input {
+                    kind: InputKind::ZmodemSend(id),
+                    ..
+                }
+                | Overlay::ConfirmReceive(id),
+            ) = self.overlay.take()
             {
                 self.cancel_zmodem_wait(id);
             }
@@ -1089,6 +1106,17 @@ impl Workspace {
                     return Action::Quit;
                 }
                 self.overlay = None;
+            }
+            Overlay::ConfirmReceive(id) => {
+                let id = *id;
+                self.overlay = None;
+                if !matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.cancel_zmodem_wait(id);
+                } else if let Some(i) = self.tab_index(id)
+                    && let Some((direction, held)) = self.tabs[i].zmodem_wait.take()
+                {
+                    self.start_transfer(i, direction, Vec::new(), held);
+                }
             }
             Overlay::Text { scroll, insert, .. } => match key.code {
                 KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
@@ -1220,7 +1248,10 @@ impl Workspace {
                     self.status = format!("Not sent: {} is not a file.", path.display());
                     return;
                 }
-                let held = self.tabs[i].zmodem_wait.take().unwrap_or_default();
+                let (_, held) = match self.tabs[i].zmodem_wait.take() {
+                    Some(w) => w,
+                    None => return,
+                };
                 self.start_transfer(i, crate::zmodem::Direction::Send, vec![path], held);
             }
             InputKind::SnippetVar {
@@ -1254,8 +1285,11 @@ impl Workspace {
     fn cancel_zmodem_wait(&mut self, id: u64) {
         if let Some(i) = self.tab_index(id) {
             let tab = &mut self.tabs[i];
-            tab.zmodem_wait = None;
             tab.send(crate::zmodem::CANCEL.to_vec());
+            // What looked like a transfer may just be text: show it.
+            if let Some((crate::zmodem::Direction::Receive, held)) = tab.zmodem_wait.take() {
+                tab.parser.process(&held);
+            }
         }
     }
 
@@ -1620,6 +1654,18 @@ fn draw_overlay(f: &mut ratatui::Frame, overlay: &mut Overlay) {
             f.render_widget(
                 Paragraph::new(" Close all tabs and quit? (y/n)")
                     .block(Block::default().borders(Borders::ALL)),
+                area,
+            );
+        }
+        Overlay::ConfirmReceive(_) => {
+            let area = centered(screen, 64, 4);
+            f.render_widget(Clear, area);
+            f.render_widget(
+                Paragraph::new(
+                    " The server wants to send you files (sz). Receive? (y/n)\n \
+                     Say no if you did not start this.",
+                )
+                .block(Block::default().borders(Borders::ALL)),
                 area,
             );
         }

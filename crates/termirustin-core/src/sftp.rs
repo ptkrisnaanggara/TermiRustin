@@ -141,12 +141,54 @@ pub async fn read_text(sftp: &SftpSession, remote: &str, max: usize) -> Result<S
     String::from_utf8(data).map_err(|_| anyhow::anyhow!("{remote} is not UTF-8 text"))
 }
 
-/// Replace a remote file's contents (an existing file keeps its permissions).
+/// Replace the contents of a remote file, or create it. The file is written
+/// in place, so its owner, permissions and links stay. A copy of the new
+/// contents is put next to it first and removed afterwards: if the connection
+/// breaks half way, that copy is complete.
 pub async fn write_file(sftp: &SftpSession, remote: &str, data: &[u8]) -> Result<()> {
+    let part = format!("{remote}{}", part_suffix());
+    // Without write access to the folder there is no copy, as before.
+    let copied = matches!(sftp.try_exists(remote).await, Ok(true))
+        && put(sftp, &part, data, Some(0o600)).await.is_ok();
+    let mut f = match sftp.create(remote).await {
+        Ok(f) => f,
+        Err(e) => {
+            // Nothing was changed yet.
+            let _ = sftp.remove_file(part.as_str()).await;
+            return Err(e).with_context(|| format!("writing {remote}"));
+        }
+    };
+    let written = async {
+        f.write_all(data).await?;
+        f.shutdown().await
+    }
+    .await;
+    match written {
+        Err(e) if copied => Err(e).with_context(|| {
+            format!("writing {remote} broke off; the new contents are complete in {part}")
+        }),
+        Err(e) => Err(e).with_context(|| format!("writing {remote}")),
+        Ok(()) => {
+            if copied {
+                let _ = sftp.remove_file(part.as_str()).await;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Create a new remote file.
+async fn put(sftp: &SftpSession, remote: &str, data: &[u8], mode: Option<u32>) -> Result<()> {
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    let mut attributes = FileAttributes::empty();
+    attributes.permissions = mode;
     let mut f = sftp
-        .create(remote)
-        .await
-        .with_context(|| format!("writing {remote}"))?;
+        .open_with_flags_and_attributes(
+            remote,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            attributes,
+        )
+        .await?;
     f.write_all(data).await?;
     f.shutdown().await?;
     Ok(())
@@ -582,12 +624,7 @@ pub async fn edit_remote(
         if edited == original || (!exists && edited.is_empty()) {
             return Ok(EditOutcome::Unchanged);
         }
-        let mut f = sftp
-            .create(remote)
-            .await
-            .with_context(|| format!("writing {remote}"))?;
-        f.write_all(&edited).await?;
-        f.shutdown().await?;
+        write_file(sftp, remote, &edited).await?;
         Ok(EditOutcome::Saved {
             bytes: edited.len() as u64,
         })

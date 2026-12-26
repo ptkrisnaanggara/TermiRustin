@@ -12,7 +12,7 @@
 //! * `--read-only` removes the `run_command` tool.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -22,17 +22,28 @@ use termirustin_core::{
     HostKeyPolicy, SshSession, Store, agents, audit, authlog, docker, monitor, paths, sftp,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_OUTPUT: usize = 100 * 1024;
+
+/// One connection's session, once it is open.
+type Slot = tokio::sync::Mutex<Option<Arc<SshSession>>>;
 
 pub struct Bridge {
     read_only: bool,
     skip_approval: bool,
     /// Run commands in a running workspace's tab when there is one.
     use_workspace: bool,
-    agent: String,
-    sessions: HashMap<String, Arc<SshSession>>,
+    agent: Mutex<String>,
+    /// Per connection, locked while connecting so that is done once.
+    sessions: Mutex<HashMap<String, Arc<Slot>>>,
+    /// Per connection: commands in the workspace share a tab, one at a time.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Calls being worked on, by request id, to cancel them.
+    running: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    /// Held while the list of agents is read and changed.
+    registry: Mutex<()>,
     audit_path: std::path::PathBuf,
 }
 
@@ -42,54 +53,107 @@ impl Bridge {
             read_only,
             skip_approval: false,
             use_workspace: true,
-            agent: "unknown-agent".into(),
-            sessions: HashMap::new(),
+            agent: Mutex::new("unknown-agent".into()),
+            sessions: Default::default(),
+            turns: Default::default(),
+            running: Default::default(),
+            registry: Default::default(),
             audit_path: paths::agent_audit_log()?,
         })
     }
 
-    pub async fn serve_stdio(mut self) -> Result<()> {
+    /// Answer requests until stdin closes. Tool calls run side by side, so a
+    /// long one does not hold up the others and can be cancelled.
+    pub async fn serve_stdio(self) -> Result<()> {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        let mut stdout = tokio::io::stdout();
+        let (replies, mut to_write) = mpsc::unbounded_channel::<Value>();
+        let writer = tokio::spawn(async move {
+            let mut stdout = tokio::io::stdout();
+            while let Some(reply) = to_write.recv().await {
+                let line = format!("{reply}\n");
+                stdout.write_all(line.as_bytes()).await?;
+                stdout.flush().await?;
+            }
+            std::io::Result::Ok(())
+        });
+        let mut calls = tokio::task::JoinSet::new();
         eprintln!(
             "termirustin agent bridge ready{}",
             if self.read_only { " (read-only)" } else { "" }
         );
+        let bridge = Arc::new(self);
         while let Some(line) = lines.next_line().await? {
+            while calls.try_join_next().is_some() {}
             if line.trim().is_empty() {
                 continue;
             }
-            let reply = match serde_json::from_str::<Value>(&line) {
-                Ok(msg) => self.handle(msg).await,
-                Err(e) => Some(error_response(
-                    Value::Null,
-                    -32700,
-                    &format!("parse error: {e}"),
-                )),
+            let msg = match serde_json::from_str::<Value>(&line) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    let text = format!("parse error: {e}");
+                    let _ = replies.send(error_response(Value::Null, -32700, &text));
+                    continue;
+                }
             };
-            if let Some(reply) = reply {
-                stdout
-                    .write_all(serde_json::to_string(&reply)?.as_bytes())
-                    .await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
+            let is_call = msg.get("method").and_then(Value::as_str) == Some("tools/call");
+            let cancel = bridge.register(&msg);
+            let (bridge, replies) = (bridge.clone(), replies.clone());
+            let work = async move {
+                if let Some(reply) = bridge.answer(msg, cancel).await {
+                    let _ = replies.send(reply);
+                }
+            };
+            if is_call {
+                calls.spawn(work);
+            } else {
+                work.await;
             }
         }
+        while calls.join_next().await.is_some() {}
+        drop(replies);
+        writer.await??;
         Ok(())
     }
 
     /// Handle one JSON-RPC message. Notifications get no reply.
-    pub async fn handle(&mut self, msg: Value) -> Option<Value> {
+    #[cfg(test)]
+    async fn handle(&self, msg: Value) -> Option<Value> {
+        let cancel = self.register(&msg);
+        self.answer(msg, cancel).await
+    }
+
+    /// Note a call before work on it starts, so that it can be cancelled.
+    fn register(&self, msg: &Value) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        if let Some(id) = msg.get("id")
+            && msg.get("method").and_then(Value::as_str) == Some("tools/call")
+        {
+            self.running.lock().unwrap().insert(id.to_string(), tx);
+        }
+        rx
+    }
+
+    async fn answer(&self, msg: Value, cancel: oneshot::Receiver<()>) -> Option<Value> {
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or(json!({}));
+        if method == "notifications/cancelled"
+            && let Some(call) = params.get("requestId")
+            && let Some(tx) = self.running.lock().unwrap().remove(&call.to_string())
+        {
+            let _ = tx.send(());
+        }
         let id = id?; // notifications (initialized, cancelled, …) need no answer
 
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tools() })),
-            "tools/call" => Ok(self.call_tool(&params).await),
+            "tools/call" => {
+                let result = self.call_tool(&params, cancel).await;
+                self.running.lock().unwrap().remove(&id.to_string());
+                Ok(result?) // a cancelled call gets no answer
+            }
             _ => Err((-32601, format!("method not found: {method}"))),
         };
         Some(match result {
@@ -98,9 +162,10 @@ impl Bridge {
         })
     }
 
-    fn initialize(&mut self, params: &Value) -> Value {
+    fn initialize(&self, params: &Value) -> Value {
         if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
-            self.agent = name.chars().filter(|c| !c.is_control()).take(64).collect();
+            *self.agent.lock().unwrap() =
+                name.chars().filter(|c| !c.is_control()).take(64).collect();
         }
         let requested = params
             .get("protocolVersion")
@@ -170,7 +235,13 @@ impl Bridge {
         tools
     }
 
-    async fn call_tool(&mut self, params: &Value) -> Value {
+    fn agent(&self) -> String {
+        self.agent.lock().unwrap().clone()
+    }
+
+    /// None when the agent cancelled the call.
+    async fn call_tool(&self, params: &Value, cancel: oneshot::Receiver<()>) -> Option<Value> {
+        let agent = self.agent();
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -181,11 +252,19 @@ impl Bridge {
             .get("connection")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let mut entry = audit::Entry::new(&self.agent, &name, connection.as_deref(), args.clone());
+        let mut entry = audit::Entry::new(&agent, &name, connection.as_deref(), args.clone());
         let started = Instant::now();
 
+        let mut cancelled = false;
         let outcome = match self.check_approved() {
-            Ok(()) => self.dispatch(&name, &args, &mut entry).await,
+            // Dropping the work also stops its command on the server.
+            Ok(()) => tokio::select! {
+                r = self.dispatch(&name, &args, &mut entry) => r,
+                Ok(()) = cancel => {
+                    cancelled = true;
+                    Err(anyhow!("cancelled by the agent"))
+                }
+            },
             Err(e) => Err(e),
         };
         if let Ok(text) = &outcome {
@@ -200,18 +279,21 @@ impl Bridge {
         }
         eprintln!(
             "[{}] {} {} → {}",
-            self.agent,
+            agent,
             name,
             connection.unwrap_or_default(),
             entry.outcome
         );
 
-        match outcome {
+        if cancelled {
+            return None;
+        }
+        Some(match outcome {
             Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
             Err(e) => {
                 json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true })
             }
-        }
+        })
     }
 
     /// Agents must be approved by name before any tool works.
@@ -219,26 +301,21 @@ impl Bridge {
         if self.skip_approval {
             return Ok(());
         }
+        let agent = self.agent();
+        let _one_at_a_time = self.registry.lock().unwrap();
         let mut reg = agents::Registry::load_default()?;
-        if reg.is_approved(&self.agent) {
+        if reg.is_approved(&agent) {
             return Ok(());
         }
-        if reg.note_pending(&self.agent) {
+        if reg.note_pending(&agent) {
             let _ = reg.save();
         }
         bail!(
-            "agent '{}' is not approved for TermiRustin yet. Ask the user to run: termirustin agent approve {}",
-            self.agent,
-            self.agent
+            "agent '{agent}' is not approved for TermiRustin yet. Ask the user to run: termirustin agent approve {agent}"
         )
     }
 
-    async fn dispatch(
-        &mut self,
-        name: &str,
-        args: &Value,
-        entry: &mut audit::Entry,
-    ) -> Result<String> {
+    async fn dispatch(&self, name: &str, args: &Value, entry: &mut audit::Entry) -> Result<String> {
         match name {
             "list_connections" => {
                 let store = Store::load_default()?;
@@ -260,10 +337,15 @@ impl Bridge {
                 let connection = allowed_connection(str_arg(args, "connection")?)?;
                 if self.use_workspace {
                     let req = crate::agent_link::WireRequest {
-                        agent: self.agent.clone(),
+                        agent: self.agent(),
                         connection: connection.name.clone(),
                         command: command.to_string(),
                     };
+                    let turn = {
+                        let mut turns = self.turns.lock().unwrap();
+                        turns.entry(connection.name.clone()).or_default().clone()
+                    };
+                    let _turn = turn.lock().await;
                     if let Some(reply) =
                         crate::agent_link::run_in_workspace(&req, Duration::from_secs(timeout))
                             .await?
@@ -364,12 +446,17 @@ impl Bridge {
 
     /// Open (or reuse) the session for the `connection` argument, enforcing
     /// the user's allow-list on every call so a revoke takes effect at once.
-    async fn session(&mut self, args: &Value) -> Result<Arc<SshSession>> {
+    async fn session(&self, args: &Value) -> Result<Arc<SshSession>> {
         let name = str_arg(args, "connection")?;
         let conn = allowed_connection(name)?;
         let store = Store::load_default()?;
         // Reconnect when the connection dropped or the profile changed.
-        if let Some(s) = self.sessions.get(name)
+        let slot = {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.entry(name.to_string()).or_default().clone()
+        };
+        let mut slot = slot.lock().await;
+        if let Some(s) = slot.as_ref()
             && s.serves(&conn, &store)
         {
             return Ok(s.clone());
@@ -380,7 +467,7 @@ impl Bridge {
         };
         let session =
             Arc::new(SshSession::connect(&conn, &store, &opts, Arc::new(NoPrompt)).await?);
-        self.sessions.insert(name.to_string(), session.clone());
+        *slot = Some(session.clone());
         Ok(session)
     }
 }
@@ -440,21 +527,24 @@ mod tests {
             read_only,
             skip_approval: true,
             use_workspace: false,
-            agent: "test".into(),
-            sessions: HashMap::new(),
+            agent: Mutex::new("test".into()),
+            sessions: Default::default(),
+            turns: Default::default(),
+            running: Default::default(),
+            registry: Default::default(),
             audit_path: std::env::temp_dir().join("trs-bridge-test.jsonl"),
         }
     }
 
     #[tokio::test]
     async fn handshake_and_tool_list() {
-        let mut b = bridge(false);
+        let b = bridge(false);
         let r = b
             .handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"1"}}}))
             .await
             .unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(b.agent, "claude-code");
+        assert_eq!(b.agent(), "claude-code");
         assert!(
             b.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
                 .await
@@ -473,7 +563,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"run_command".to_string()));
 
-        let mut ro = bridge(true);
+        let ro = bridge(true);
         let r = ro
             .handle(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
             .await
@@ -499,6 +589,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn cancelling_reaches_the_call() {
+        let b = bridge(false);
+        let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"server_metrics","arguments":{"connection":"x"}}});
+        let cancel = b.register(&call);
+        let notice =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
+        assert!(b.handle(notice).await.is_none());
+        assert!(b.running.lock().unwrap().is_empty());
+        assert_eq!(cancel.await, Ok(()));
     }
 
     #[test]

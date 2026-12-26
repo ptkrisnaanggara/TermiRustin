@@ -167,6 +167,15 @@ impl History {
         Self { path }
     }
 
+    /// Keep the history of a connection that was renamed.
+    pub fn rename(old: &str, new: &str) -> Result<()> {
+        let (from, to) = (Self::for_connection(old)?, Self::for_connection(new)?);
+        if from.path.exists() && !to.path.exists() {
+            std::fs::rename(from.path, to.path)?;
+        }
+        Ok(())
+    }
+
     /// Append a command, skipping blanks, immediate repeats, and commands
     /// typed with a leading space (the usual shell convention for "don't
     /// remember this").

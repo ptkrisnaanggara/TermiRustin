@@ -100,7 +100,8 @@ pub struct Snapshot {
     pub uptime_secs: f64,
     pub disk_total_kb: u64,
     pub disk_used_kb: u64,
-    /// Per interface, loopback excluded.
+    /// Per interface that carries the server's own traffic, see
+    /// [`counted_interfaces`].
     pub net: BTreeMap<String, NetCounters>,
     /// Set when the shell runs inside a container with cgroup v2 accounting.
     pub container: Option<Cgroup>,
@@ -159,9 +160,6 @@ impl Snapshot {
                 continue;
             };
             let iface = iface.trim();
-            if iface == "lo" {
-                continue;
-            }
             let nums: Vec<u64> = rest
                 .split_whitespace()
                 .filter_map(|v| v.parse().ok())
@@ -176,6 +174,10 @@ impl Snapshot {
                 );
             }
         }
+
+        let names: Vec<String> = s.net.keys().cloned().collect();
+        let counted = counted_interfaces(&names);
+        s.net.retain(|name, _| counted.contains(name));
 
         s.uptime_secs = get("uptime")
             .split_whitespace()
@@ -200,6 +202,57 @@ impl Snapshot {
     pub fn mem_used_kb(&self) -> u64 {
         self.mem_total_kb.saturating_sub(self.mem_available_kb)
     }
+}
+
+/// The interfaces to add up for a server's traffic. Loopback is not traffic,
+/// and what goes through bridges, containers, tunnels, VLANs and bonds also
+/// passes a real interface, where it would be counted a second time.
+pub fn counted_interfaces(names: &[String]) -> Vec<String> {
+    const VIRTUAL: [&str; 27] = [
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "vnet",
+        "vmbr",
+        "fwbr",
+        "fwpr",
+        "fwln",
+        "tap",
+        "tun",
+        "wg",
+        "tailscale",
+        "zt",
+        "cni",
+        "flannel",
+        "cali",
+        "cilium",
+        "lxc",
+        "lxdbr",
+        "podman",
+        "kube-",
+        "nodelocaldns",
+        "dummy",
+        "ifb",
+        "vxlan",
+        "sit",
+    ];
+    let numbered = |name: &str, prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let real = |name: &str| {
+        let vlan = name
+            .split_once('.')
+            .is_some_and(|(parent, _)| names.iter().any(|n| n == parent));
+        !vlan
+            && !VIRTUAL.iter().any(|v| name.starts_with(v))
+            && !["br", "bond", "team"].iter().any(|p| numbered(name, p))
+    };
+    let outside: Vec<String> = names.iter().filter(|n| *n != "lo").cloned().collect();
+    let counted: Vec<String> = outside.iter().filter(|n| real(n)).cloned().collect();
+    // Only virtual ones (some containers): better those than nothing.
+    if counted.is_empty() { outside } else { counted }
 }
 
 fn split_sections(output: &str) -> BTreeMap<String, String> {
@@ -384,6 +437,22 @@ mod tests {
         assert!((m.disk_percent - 25.0).abs() < 1e-9);
         assert_eq!(m.rx_bytes_per_sec, 5_000.0);
         assert_eq!(m.tx_bytes_per_sec, 1_000.0);
+    }
+
+    #[test]
+    fn traffic_is_counted_once() {
+        let pick = |names: &[&str]| {
+            counted_interfaces(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            pick(&[
+                "lo", "eth0", "docker0", "veth12ab", "br-9f", "wg0", "eth0.100"
+            ]),
+            ["eth0"]
+        );
+        assert_eq!(pick(&["bond0", "eno1", "eno2", "br0"]), ["eno1", "eno2"]);
+        assert_eq!(pick(&["enp3s0", "wlan0", "ens5"]).len(), 3);
+        assert_eq!(pick(&["lo", "tun0"]), ["tun0"]);
     }
 
     #[test]

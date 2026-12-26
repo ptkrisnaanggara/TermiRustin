@@ -187,6 +187,24 @@ impl Store {
         self.connections.iter_mut().find(|c| c.name == name)
     }
 
+    /// After a connection was renamed: update those that use it as a jump
+    /// host, which would otherwise take the old name for a host name.
+    pub fn rename_jumps(&mut self, old: &str, new: &str) {
+        for jump in self
+            .connections
+            .iter_mut()
+            .filter_map(|c| c.proxy_jump.as_mut())
+        {
+            if jump.split(',').any(|p| p.trim() == old) {
+                *jump = jump
+                    .split(',')
+                    .map(|p| if p.trim() == old { new } else { p.trim() })
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+        }
+    }
+
     /// Look up a saved connection, or treat `target` as `user@host[:port]`.
     pub fn resolve(&self, target: &str) -> Result<Connection> {
         if let Some(c) = self.get(target) {
@@ -313,5 +331,21 @@ mod tests {
         assert_eq!(loaded.search("prod")[0].name, "web");
         assert_eq!(loaded.groups(), vec!["prod".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renaming_a_jump_host() {
+        let mut store = Store::default();
+        for (name, jump) in [("a", "gw"), ("b", "x@h:22, gw"), ("c", "gw2")] {
+            let mut c = Connection::new(name, "h", "u");
+            c.proxy_jump = Some(jump.into());
+            store.upsert(c);
+        }
+        store.rename_jumps("gw", "gate");
+        let jump = |n: &str| store.get(n).unwrap().proxy_jump.clone().unwrap();
+        assert_eq!(
+            [jump("a"), jump("b"), jump("c")],
+            ["gate", "x@h:22,gate", "gw2"]
+        );
     }
 }

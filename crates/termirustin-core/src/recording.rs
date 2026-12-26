@@ -48,6 +48,7 @@ impl Sink {
 pub struct Recorder {
     out: Sink,
     start: Instant,
+    flushed: Instant,
     /// Bytes of an incomplete UTF-8 sequence carried to the next chunk.
     pending: Vec<u8>,
     pub path: PathBuf,
@@ -90,6 +91,7 @@ impl Recorder {
         Ok(Self {
             out,
             start: Instant::now(),
+            flushed: Instant::now(),
             pending: Vec::new(),
             path: path.to_path_buf(),
         })
@@ -119,6 +121,11 @@ impl Recorder {
         let t = self.start.elapsed().as_secs_f64();
         self.out
             .line(&json!([(t * 1e6).round() / 1e6, kind, data]).to_string())?;
+        // Lose little if the program is killed.
+        if self.flushed.elapsed() > Duration::from_secs(1) {
+            self.out.out.flush()?;
+            self.flushed = Instant::now();
+        }
         Ok(())
     }
 

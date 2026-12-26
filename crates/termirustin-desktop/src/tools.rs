@@ -80,7 +80,23 @@ fn blank(s: Option<String>) -> Option<String> {
 
 /// Add a connection, or update `original` (which may be renamed).
 #[tauri::command]
-pub fn save_connection(form: ConnForm, original: Option<String>) -> R<()> {
+pub async fn save_connection(
+    state: State<'_, AppState>,
+    form: ConnForm,
+    original: Option<String>,
+) -> R<()> {
+    let name = form.name.trim().to_string();
+    store_connection(form, original.as_deref())?;
+    if let Some(old) = original.filter(|old| *old != name) {
+        // The rest is kept under the connection's name.
+        let _ = History::rename(&old, &name);
+        let _ = netcheck::Store::default_location().and_then(|s| s.rename(&old, &name));
+        crate::term::renamed(&state, &old, &name).await;
+    }
+    Ok(())
+}
+
+fn store_connection(form: ConnForm, original: Option<&str>) -> R<()> {
     let name = form.name.trim().to_string();
     if name.is_empty() || name.contains(char::is_whitespace) {
         return Err("the name must be one word, like web-1".into());
@@ -106,7 +122,7 @@ pub fn save_connection(form: ConnForm, original: Option<String>) -> R<()> {
     match original {
         Some(old) => {
             let existing = store
-                .get(&old)
+                .get(old)
                 .cloned()
                 .ok_or_else(|| format!("no saved connection named '{old}'"))?;
             if old != name && store.get(&name).is_some() {
@@ -117,8 +133,11 @@ pub fn save_connection(form: ConnForm, original: Option<String>) -> R<()> {
             conn.agent_allowed = existing.agent_allowed;
             conn.traffic_quota = existing.traffic_quota;
             conn.netcheck = existing.netcheck;
-            store.remove(&old);
+            store.remove(old);
             store.upsert(conn);
+            if old != name {
+                store.rename_jumps(old, &name);
+            }
         }
         None => store.add(conn).map_err(err)?,
     }
@@ -293,9 +312,8 @@ pub async fn connected(state: State<'_, AppState>) -> R<Vec<String>> {
 /// Disconnect from a server (its open terminals end too).
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>, name: String) -> R<()> {
-    if let Some(s) = state.sessions.lock().await.remove(&name)
-        && let Ok(s) = std::sync::Arc::try_unwrap(s)
-    {
+    let session = state.sessions.lock().await.remove(&name);
+    if let Some(s) = session {
         let _ = s.close().await;
     }
     Ok(())
@@ -779,11 +797,7 @@ pub async fn ai_suggest(app: AppHandle, name: Option<String>, request: String) -
         .suggest_command(&request, &ctx)
         .await
         .map_err(err)?;
-    let insert = text
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join(" && ");
+    let insert = ai::insert_text(&text);
     Ok(Suggestion {
         dangerous: ai::is_dangerous(&text),
         text,

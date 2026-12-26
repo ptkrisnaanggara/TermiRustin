@@ -24,7 +24,7 @@ dan open source.
 | Pengelola koneksi (TUI) | `termirustin` | Daftar, cari (`/`), favorit (`f`), grup, tag, buka di workspace (Enter), shell biasa (`s`), monitor (`m`), izin agen (`a`) |
 | Workspace (tab) | `ws [NAMA...]` | Beberapa shell dalam tab di satu jendela, dengan emulator terminal, scrollback, riwayat, snippet, AI, file browser, monitor, dan rekaman per tab. Lihat [Workspace](#workspace) |
 | File browser dua panel | `Alt+f` di workspace | Komputer ini di kiri, server di kanan: salin file **atau seluruh folder** dua arah dengan progres, edit file remote, buat/hapus folder |
-| Transfer `rz`/`sz` | ketik `rz` atau `sz FILE` di tab (workspace dan aplikasi desktop) | ZMODEM lewat lrzsz lokal: unduhan masuk ke folder Downloads, unggahan memilih file lokal |
+| Transfer `rz`/`sz` | ketik `rz` atau `sz FILE` di tab (workspace dan aplikasi desktop) | ZMODEM lewat lrzsz lokal: unduhan masuk ke folder Downloads setelah Anda menyetujuinya, unggahan memilih file lokal |
 | Profil | `add`, `ls`, `rm`, `fav` | Disimpan di `connections.toml`. **Tidak pernah menyimpan password** |
 | Impor | `import` | Dari `~/.ssh/config` (Host, HostName, User, Port, IdentityFile, ProxyJump) |
 | Terminal | `connect NAMA [--record]` | Shell interaktif dengan PTY, ikut resize, exit code diteruskan |
@@ -39,7 +39,7 @@ dan open source.
 | Riwayat perintah | `history NAMA [cari]` | Dari `exec`, `snip run`, dan yang diketik di shell interaktif (baris yang diedit dengan panah/Tab diabaikan; baris berawalan spasi tidak dicatat; yang tidak ditampilkan server saat diketik, seperti password `sudo`, tidak pernah dicatat) |
 | Edit file remote | `edit NAMA PATH` | Buka di `$VISUAL`/`$EDITOR` lokal, simpan balik jika berubah (izin file dipertahankan). Editor GUI: `EDITOR="code --wait"` |
 | Jaringan | `net run [NAMA]`, `net enable NAMA`, `net watch --every 30m`, `net history NAMA` | RTT perintah SSH + jitter, throughput unduh/unggah, packet loss dari sini ke server dan dari server ke internet (`--target`). Disimpan 7 hari; tiap hasil dibandingkan dengan median 24 jam dan ditandai ⚠ bila memburuk |
-| Kuota trafik | `quota set NAMA 1000 --reset-day 15`, `quota show NAMA` | Dari `vnstat` di server; tampil juga di dashboard monitor beserta proyeksi akhir periode |
+| Kuota trafik | `quota set NAMA 1000 --reset-day 15`, `quota show NAMA` | Dari `vnstat` di server (interface fisik saja, tanpa bridge/kontainer/VPN); tampil juga di dashboard monitor beserta proyeksi akhir periode |
 | Rekaman sesi | `connect --record`, `rec list/play/search/export` | Format asciicast v2 (bisa diputar `asciinema`). Setelah `rec vault init`, rekaman dienkripsi (`.tcast`) |
 | Sinkronisasi terenkripsi | `sync export FOLDER`, `sync import FOLDER [--dry-run]` | Koneksi, snippet, dan private key dalam satu file terenkripsi di folder bersama (Dropbox, iCloud Drive, Syncthing, …) |
 | AI (akun Anda) | `ai providers/login/logout/use`, `ai suggest ...`, `ai explain ...` | Bahasa biasa → perintah shell (selalu minta konfirmasi sebelum dijalankan); jelaskan error |
@@ -119,7 +119,7 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   **Record**. `Ctrl/⌘+1..9` pindah tab, `Ctrl+Shift+T`/`⌘T` tab baru, `Ctrl+Shift+W`/`⌘W` tutup tab.
 - **Split view**: tombol **Split** atau `Ctrl+Shift+D`/`⌘D` menampilkan dua terminal berdampingan
   (tab berikutnya, atau tab baru ke server yang sama). Klik panel untuk memindah fokus.
-- **`rz`/`sz` di tab terminal**: `sz FILE` di server menyimpan file ke folder Downloads; `rz` membuka
+- **`rz`/`sz` di tab terminal**: `sz FILE` di server menyimpan file ke folder Downloads (aplikasi bertanya dulu); `rz` membuka
   dialog pilih file. Progres tampil di atas terminal, dengan tombol Cancel.
 - **Prompt aman**: password dan kode 2FA ditanyakan di dialog dan tidak disimpan; host key yang belum
   dikenal ditampilkan dengan fingerprint dan harus dikonfirmasi.

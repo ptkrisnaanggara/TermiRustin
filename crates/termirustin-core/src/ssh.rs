@@ -227,6 +227,50 @@ fn verify_host_key(
         .map_err(|e| format!("could not record host key: {e}"))
 }
 
+/// A command running on the server. When nobody waits for it any more (a
+/// time limit passed, the caller gave up), it is stopped there too.
+struct Running(Option<russh::Channel<client::Msg>>);
+
+impl Running {
+    fn channel(&mut self) -> &mut russh::Channel<client::Msg> {
+        self.0.as_mut().expect("taken only at the end")
+    }
+
+    async fn collect(mut self) -> ExecOutput {
+        let mut out = ExecOutput::default();
+        while let Some(msg) = self.channel().wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => out.exit_status = Some(exit_status),
+                _ => {}
+            }
+        }
+        self.0 = None;
+        out
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut channel) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = channel.signal(russh::Sig::TERM).await;
+                let ended = async { while channel.wait().await.is_some() {} };
+                if tokio::time::timeout(Duration::from_secs(2), ended)
+                    .await
+                    .is_err()
+                {
+                    let _ = channel.signal(russh::Sig::KILL).await;
+                }
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
+
 /// An authenticated SSH connection.
 pub struct SshSession {
     handle: Handle<Handler>,
@@ -369,23 +413,16 @@ impl SshSession {
         })
     }
 
-    /// Run a command and collect its output.
+    /// Run a command and collect its output. Dropping the future stops the
+    /// command on the server.
     pub async fn exec(&self, command: &str) -> Result<ExecOutput> {
-        let mut channel = self.handle.channel_open_session().await?;
+        let mut running = Running(Some(self.handle.channel_open_session().await?));
+        let channel = running.channel();
         channel.exec(true, command).await?;
-        let mut out = ExecOutput::default();
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => out.exit_status = Some(exit_status),
-                _ => {}
-            }
-        }
-        Ok(out)
+        Ok(running.collect().await)
     }
 
-    /// Run a command with a time limit.
+    /// Run a command with a time limit; it is stopped when that passes.
     pub async fn exec_timeout(&self, command: &str, limit: Duration) -> Result<ExecOutput> {
         tokio::time::timeout(limit, self.exec(command))
             .await
@@ -404,22 +441,14 @@ impl SshSession {
 
     /// Run a command, feeding `input` to its stdin, and collect its output.
     pub async fn exec_with_input(&self, command: &str, input: &[u8]) -> Result<ExecOutput> {
-        let mut channel = self.handle.channel_open_session().await?;
+        let mut running = Running(Some(self.handle.channel_open_session().await?));
+        let channel = running.channel();
         channel.exec(true, command).await?;
         for chunk in input.chunks(32 * 1024) {
             channel.data(chunk).await?;
         }
         channel.eof().await?;
-        let mut out = ExecOutput::default();
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => out.exit_status = Some(exit_status),
-                _ => {}
-            }
-        }
-        Ok(out)
+        Ok(running.collect().await)
     }
 
     /// Open an interactive shell with a PTY of the given size.
@@ -458,7 +487,7 @@ impl SshSession {
         !self.is_closed() && route(conn, store).is_ok_and(|r| r == self.route)
     }
 
-    pub async fn close(self) -> Result<()> {
+    pub async fn close(&self) -> Result<()> {
         self.handle
             .disconnect(Disconnect::ByApplication, "", "en")
             .await?;

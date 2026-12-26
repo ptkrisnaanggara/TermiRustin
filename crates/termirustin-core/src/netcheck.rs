@@ -375,6 +375,15 @@ impl Store {
         self.dir.join(format!("{safe}.jsonl"))
     }
 
+    /// Keep the results of a connection that was renamed.
+    pub fn rename(&self, old: &str, new: &str) -> Result<()> {
+        let (from, to) = (self.file(old), self.file(new));
+        if from.exists() && !to.exists() {
+            std::fs::rename(from, to)?;
+        }
+        Ok(())
+    }
+
     pub fn load(&self, connection: &str) -> Vec<CheckResult> {
         std::fs::read_to_string(self.file(connection))
             .map(|t| {

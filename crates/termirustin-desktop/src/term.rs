@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, oneshot};
 
-use termirustin_core::agent_link::{self, Pending, Request};
+use termirustin_core::agent_link::{self, AgentShell, Request};
 use termirustin_core::recording::{self, Recorder};
 use termirustin_core::snippets::{self, History, LineCapture};
 use termirustin_core::ssh::{ConnectOptions, Prompter};
@@ -32,8 +32,9 @@ pub enum TermCmd {
     Close,
     StartRec(Recorder),
     StopRec(oneshot::Sender<Option<PathBuf>>),
-    Agent(Vec<u8>, Pending),
-    /// Files picked for a server-side `rz` (None: cancelled).
+    Agent(Request),
+    /// Files picked for a server-side `rz`, or any list to accept what `sz`
+    /// sends (None: declined).
     ZmodemSend(Option<Vec<PathBuf>>),
     ZmodemCancel,
 }
@@ -47,7 +48,8 @@ pub enum TermEvent {
     Exit {
         code: Option<u32>,
     },
-    /// rz/sz: `stage` is "pick" (choose files to send), "start",
+    /// rz/sz: `stage` is "pick" (choose files to send), "offer" (the server
+    /// wants to send files: ask), "start",
     /// "progress" or "done" (`ok` says whether it worked).
     Transfer {
         stage: &'static str,
@@ -61,6 +63,8 @@ pub struct Term {
     /// Where it was opened: the profile may name another server by now.
     destination: String,
     pub agent: Option<String>,
+    /// An agent's command is running here.
+    agent_busy: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<TermCmd>,
     history: Option<History>,
     capture: LineCapture,
@@ -81,6 +85,8 @@ impl Term {
 
 #[derive(Default)]
 pub struct AppState {
+    /// The question whether to quit is on screen.
+    pub asking_to_quit: AtomicBool,
     pub sessions: tokio::sync::Mutex<HashMap<String, Arc<SshSession>>>,
     /// Held per server while connecting, so two views of it never ask twice
     /// and a server that does not answer holds up nobody else.
@@ -261,12 +267,14 @@ pub async fn open_terminal(
     let state = app.state::<AppState>();
     let id = state.id();
     let (tx, rx) = mpsc::unbounded_channel();
+    let agent_busy = Arc::new(AtomicBool::new(false));
     state.terms.lock().unwrap().insert(
         id,
         Term {
             conn: name.clone(),
             destination: s.label.clone(),
             agent: agent.clone(),
+            agent_busy: agent_busy.clone(),
             tx: tx.clone(),
             history: History::for_connection(&name).ok(),
             capture: LineCapture::default(),
@@ -274,7 +282,14 @@ pub async fn open_terminal(
             alive: true,
         },
     );
-    tauri::async_runtime::spawn(pump(app.clone(), id, channel, rx, on_event));
+    tauri::async_runtime::spawn(pump(
+        app.clone(),
+        id,
+        channel,
+        rx,
+        on_event,
+        agent_busy.clone(),
+    ));
     // Run agent commands that were waiting for this tab.
     if let Some(agent) = agent {
         let waiting: Vec<Request> = {
@@ -286,8 +301,8 @@ pub async fn open_terminal(
             mine
         };
         for req in waiting {
-            let (bytes, pending) = req.start();
-            let _ = tx.send(TermCmd::Agent(bytes, pending));
+            agent_busy.store(true, Ordering::SeqCst);
+            let _ = tx.send(TermCmd::Agent(req));
         }
     }
     Ok(id)
@@ -299,17 +314,19 @@ async fn pump(
     mut channel: russh::Channel<russh::client::Msg>,
     mut rx: mpsc::UnboundedReceiver<TermCmd>,
     out: Channel<TermEvent>,
+    agent_busy: Arc<AtomicBool>,
 ) {
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut recorder: Option<Recorder> = None;
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut agent_shell = AgentShell::default();
     let mut exit = None;
     // rz/sz: bytes the local tool sends to the server, and its progress.
     let (zout_tx, mut zout_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (zev_tx, mut zev_rx) = mpsc::unbounded_channel::<zmodem::Event>();
     let mut transfer: Option<zmodem::Transfer> = None;
-    // Server output held while the user picks files for the server's `rz`.
-    let mut held: Option<Vec<u8>> = None;
+    // Server output held while the user picks files for the server's `rz`, or
+    // decides about files its `sz` wants to send.
+    let mut held: Option<(Direction, Vec<u8>)> = None;
     let download_dir = paths::download_dir().unwrap_or_else(|| PathBuf::from("."));
     let start = |direction: Direction, files: &[PathBuf]| {
         let zout = zout_tx.clone();
@@ -351,13 +368,19 @@ async fn pump(
                     }
                 }
                 Some(TermCmd::ZmodemSend(files)) => {
-                    let Some(rest) = held.take() else { continue };
+                    let Some((direction, rest)) = held.take() else { continue };
+                    let receive = direction == Direction::Receive;
                     match files {
-                        Some(files) if !files.is_empty() => match start(Direction::Send, &files) {
+                        Some(files) if receive || !files.is_empty() => match start(direction, &files) {
                             Ok(t) => {
                                 t.feed(&rest);
                                 transfer = Some(t);
-                                notice("start", format!("Sending {} file(s)…", files.len()), true);
+                                let text = if receive {
+                                    format!("Receiving into {} — Ctrl+C cancels", download_dir.display())
+                                } else {
+                                    format!("Sending {} file(s)…", files.len())
+                                };
+                                notice("start", text, true);
                             }
                             Err(e) => {
                                 let _ = channel.data(zmodem::CANCEL).await;
@@ -366,7 +389,13 @@ async fn pump(
                         },
                         _ => {
                             let _ = channel.data(zmodem::CANCEL).await;
-                            notice("done", "Upload cancelled.".into(), false);
+                            if receive {
+                                // What looked like a transfer may just be text: show it.
+                                let _ = out.send(TermEvent::Data { data: b64.encode(&rest) });
+                                notice("done", "Files from the server declined.".into(), false);
+                            } else {
+                                notice("done", "Upload cancelled.".into(), false);
+                            }
                         }
                     }
                 }
@@ -388,9 +417,10 @@ async fn pump(
                 Some(TermCmd::StopRec(reply)) => {
                     let _ = reply.send(recorder.take().and_then(|r| r.finish().ok()));
                 }
-                Some(TermCmd::Agent(bytes, p)) => {
-                    pending.push(p);
-                    if channel.data(&bytes[..]).await.is_err() {
+                Some(TermCmd::Agent(req)) => {
+                    let typed = agent_shell.run(req);
+                    agent_busy.store(agent_shell.busy(), Ordering::SeqCst);
+                    if !typed.is_empty() && channel.data(&typed[..]).await.is_err() {
                         break;
                     }
                 }
@@ -434,7 +464,7 @@ async fn pump(
                         Some(_) => zmodem::after_transfer(&data),
                         None => &data,
                     };
-                    if let Some(h) = held.as_mut() {
+                    if let Some((_, h)) = held.as_mut() {
                         h.extend_from_slice(data);
                         continue;
                     }
@@ -447,29 +477,24 @@ async fn pump(
                         if let Some(rec) = recorder.as_mut() && rec.output(shown).is_err() {
                             recorder = None;
                         }
-                        agent_link::on_output(&mut pending, shown);
+                        if agent_shell.busy() {
+                            let typed = agent_shell.output(shown);
+                            agent_busy.store(agent_shell.busy(), Ordering::SeqCst);
+                            if !typed.is_empty() && channel.data(&typed[..]).await.is_err() {
+                                break;
+                            }
+                        }
                         if out.send(TermEvent::Data { data: b64.encode(shown) }).is_err() {
                             break;
                         }
                     }
                     match found {
-                        Some((Direction::Receive, rest)) => match start(Direction::Receive, &[]) {
-                            Ok(t) => {
-                                t.feed(&rest);
-                                transfer = Some(t);
-                                notice(
-                                    "start",
-                                    format!("Receiving into {} — Ctrl+C cancels", download_dir.display()),
-                                    true,
-                                );
-                            }
-                            Err(e) => {
-                                let _ = channel.data(zmodem::CANCEL).await;
-                                notice("done", err(e), false);
-                            }
-                        },
+                        Some((Direction::Receive, rest)) => {
+                            held = Some((Direction::Receive, rest));
+                            notice("offer", download_dir.display().to_string(), true);
+                        }
                         Some((Direction::Send, rest)) => {
-                            held = Some(rest);
+                            held = Some((Direction::Send, rest));
                             notice("pick", "The server is waiting for files (rz).".into(), true);
                         }
                         None => {}
@@ -481,7 +506,7 @@ async fn pump(
             },
         }
     }
-    agent_link::on_closed(&mut pending);
+    agent_shell.closed();
     if let Some(rec) = recorder {
         let _ = rec.finish();
     }
@@ -526,7 +551,8 @@ pub fn term_insert(state: State<'_, AppState>, id: u64, text: String, bracketed:
     })
 }
 
-/// Answer a server-side `rz`: the files to send, or None to cancel. With
+/// Answer a server-side `rz` (the files to send) or `sz` (any list accepts
+/// its files), or None to decline. With
 /// `cancel`, stop a running rz/sz instead.
 #[tauri::command]
 pub fn term_zmodem(
@@ -617,6 +643,53 @@ pub async fn term_record(
     })
 }
 
+/// Terminals that would end if the app quit now.
+pub fn live_terminals(app: &AppHandle) -> usize {
+    let state = app.state::<AppState>();
+    let terms = state.terms.lock().unwrap();
+    terms.values().filter(|t| t.alive).count()
+}
+
+/// The app is quitting: write recordings out to the end.
+pub fn finish_recordings(app: &AppHandle) {
+    let recording: Vec<_> = {
+        let state = app.state::<AppState>();
+        let terms = state.terms.lock().unwrap();
+        terms
+            .values()
+            .filter(|t| t.alive && t.recording)
+            .map(|t| t.tx.clone())
+            .collect()
+    };
+    if recording.is_empty() {
+        return;
+    }
+    tauri::async_runtime::block_on(async {
+        let all = async {
+            for tx in recording {
+                let (reply, done) = oneshot::channel();
+                let _ = tx.send(TermCmd::StopRec(reply));
+                let _ = done.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), all).await;
+    });
+}
+
+/// A connection was renamed: its open terminals and session follow.
+pub async fn renamed(state: &AppState, old: &str, new: &str) {
+    for t in state.terms.lock().unwrap().values_mut() {
+        if t.conn == old {
+            t.conn = new.to_string();
+            t.history = History::for_connection(new).ok();
+        }
+    }
+    let mut sessions = state.sessions.lock().await;
+    if let Some(s) = sessions.remove(old) {
+        sessions.insert(new.to_string(), s);
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct AgentOpen {
     connection: String,
@@ -666,6 +739,8 @@ fn on_agent_request(app: &AppHandle, req: Request) {
                 && t.conn == req.connection
                 && t.destination == destination
                 && t.agent.as_deref() == Some(&req.agent)
+                // A program still running there would read this as input.
+                && !t.agent_busy.swap(true, Ordering::SeqCst)
         })
         .map(|t| t.tx.clone());
     let _ = app.emit(
@@ -678,8 +753,7 @@ fn on_agent_request(app: &AppHandle, req: Request) {
     );
     match existing {
         Some(tx) => {
-            let (bytes, pending) = req.start();
-            let _ = tx.send(TermCmd::Agent(bytes, pending));
+            let _ = tx.send(TermCmd::Agent(req));
         }
         None => {
             let open = AgentOpen {
