@@ -36,7 +36,7 @@ dan open source.
 | SFTP | `sftp NAMA ls/get/put` | Dengan progres |
 | SSH key | `key gen`, `key install NAMA` | Ed25519; `install` memindahkan login password ke key dalam satu langkah, lalu menguji key-nya |
 | Snippet | `snip add/ls/rm/run` | Perintah tersimpan dengan `{{placeholder}}` |
-| Riwayat perintah | `history NAMA [cari]` | Dari `exec`, `snip run`, dan yang diketik di shell interaktif (baris yang diedit dengan panah/Tab diabaikan; baris berawalan spasi tidak dicatat) |
+| Riwayat perintah | `history NAMA [cari]` | Dari `exec`, `snip run`, dan yang diketik di shell interaktif (baris yang diedit dengan panah/Tab diabaikan; baris berawalan spasi tidak dicatat; yang tidak ditampilkan server saat diketik, seperti password `sudo`, tidak pernah dicatat) |
 | Edit file remote | `edit NAMA PATH` | Buka di `$VISUAL`/`$EDITOR` lokal, simpan balik jika berubah (izin file dipertahankan). Editor GUI: `EDITOR="code --wait"` |
 | Jaringan | `net run [NAMA]`, `net enable NAMA`, `net watch --every 30m`, `net history NAMA` | RTT perintah SSH + jitter, throughput unduh/unggah, packet loss dari sini ke server dan dari server ke internet (`--target`). Disimpan 7 hari; tiap hasil dibandingkan dengan median 24 jam dan ditandai ⚠ bila memburuk |
 | Kuota trafik | `quota set NAMA 1000 --reset-day 15`, `quota show NAMA` | Dari `vnstat` di server; tampil juga di dashboard monitor beserta proyeksi akhir periode |
@@ -187,8 +187,9 @@ sudah ada di `known_hosts`. Jalankan sebagai service, atau panggil `net run` dar
 
 - **Host key** dicek terhadap `~/.ssh/known_hosts` (kompatibel dengan OpenSSH). Key yang belum dikenal
   ditanyakan dulu (atau `--accept-new-host-keys`); **key yang berubah selalu ditolak**.
-- **Autentikasi**: ssh-agent (Unix: `SSH_AUTH_SOCK`; Windows: OpenSSH agent pipe atau Pageant) → identity file
-  profil (atau `~/.ssh/id_ed25519|id_ecdsa|id_rsa`) → password → keyboard-interactive (OTP/2FA).
+- **Autentikasi**: key milik profil (dari ssh-agent bila ada di sana, atau dari file-nya) → key lain di ssh-agent
+  (Unix: `SSH_AUTH_SOCK`; Windows: OpenSSH agent pipe atau Pageant). Tanpa key di profil: ssh-agent →
+  `~/.ssh/id_ed25519|id_ecdsa|id_rsa`. Setelah itu password → keyboard-interactive (OTP/2FA).
   Login dua faktor (mis. key + kode) didukung.
   Password dan passphrase hanya ditanyakan saat dibutuhkan, tidak pernah disimpan.
 - **Rekaman sesi** bisa berisi data sensitif; file dibuat dengan izin `0600`. Dengan vault
@@ -200,7 +201,8 @@ sudah ada di `known_hosts`. Jalankan sebagai service, atau panggil `net run` dar
   Penyedia folder tidak pernah melihat isinya. Saat impor, entri dengan nama sama diganti, entri
   lokal lain tetap ada, dan key lokal tidak pernah ditimpa: key sinkronan yang berbeda disimpan
   sebagai `NAMA-synced1`. Pakai `--no-keys` agar private key tidak ikut. Untuk skrip, passphrase
-  bisa diberikan lewat `TERMIRUSTIN_PASSPHRASE`.
+  bisa diberikan lewat `TERMIRUSTIN_PASSPHRASE`. Izin agen AI diatur per perangkat: impor tidak pernah
+  menyalakannya.
 
 ## Asisten AI
 

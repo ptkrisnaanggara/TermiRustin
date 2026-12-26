@@ -71,8 +71,10 @@ impl Registry {
         }
     }
 
-    /// Returns true if the agent was approved before.
+    /// Withdraw an approval or turn down a pending request. Returns true if
+    /// the agent was approved before.
     pub fn revoke(&mut self, name: &str) -> bool {
+        self.pending.retain(|p| p.name != name);
         let before = self.approved.len();
         self.approved.retain(|a| a.name != name);
         before != self.approved.len()
@@ -108,6 +110,9 @@ mod tests {
         assert!(r.is_approved("codex"));
         assert!(r.revoke("codex"));
         assert!(!r.revoke("codex"));
+        r.note_pending("other");
+        r.revoke("other");
+        assert!(r.pending.is_empty(), "denying clears the request");
         let _ = std::fs::remove_file(path);
     }
 }

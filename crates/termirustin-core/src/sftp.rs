@@ -152,8 +152,46 @@ pub async fn write_file(sftp: &SftpSession, remote: &str, data: &[u8]) -> Result
     Ok(())
 }
 
+/// The name a new file or folder has while it is being copied, so that an
+/// interrupted copy never looks like a finished one.
+fn part_suffix() -> String {
+    format!(
+        ".part-{}",
+        crate::crypto::to_hex(&crate::crypto::random::<4>())
+    )
+}
+
+fn local_part(target: &Path) -> std::path::PathBuf {
+    let mut p = target.as_os_str().to_owned();
+    p.push(part_suffix());
+    p.into()
+}
+
 /// Copy a remote file to a local path. Returns the number of bytes copied.
+/// A new file gets its name only once it is complete.
 pub async fn download(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    progress: impl FnMut(u64),
+) -> Result<u64> {
+    if local.exists() {
+        return fetch(sftp, remote, local, progress).await;
+    }
+    let part = local_part(local);
+    let result = match fetch(sftp, remote, &part, progress).await {
+        Ok(n) => std::fs::rename(&part, local)
+            .map(|()| n)
+            .with_context(|| format!("creating {}", local.display())),
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+async fn fetch(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
@@ -170,7 +208,32 @@ pub async fn download(
 }
 
 /// Copy a local file to a remote path. Returns the number of bytes copied.
+/// A new file gets its name only once it is complete.
 pub async fn upload(
+    sftp: &SftpSession,
+    local: &Path,
+    remote: &str,
+    progress: impl FnMut(u64),
+) -> Result<u64> {
+    if !matches!(sftp.try_exists(remote).await, Ok(false)) {
+        return send(sftp, local, remote, progress).await;
+    }
+    let part = format!("{remote}{}", part_suffix());
+    let result = match send(sftp, local, &part, progress).await {
+        Ok(n) => sftp
+            .rename(part.as_str(), remote)
+            .await
+            .map(|()| n)
+            .with_context(|| format!("creating {remote}")),
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = sftp.remove_file(part.as_str()).await;
+    }
+    result
+}
+
+async fn send(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
@@ -252,16 +315,61 @@ pub async fn measure_remote(sftp: &SftpSession, root: &str) -> Result<TreeStats>
 
 /// Copy the local folder `local` to the remote path `remote`, which must not
 /// exist yet. `progress` gets the bytes copied so far across all files.
-/// Symlinks and special files are skipped, never followed.
+/// Symlinks and special files are skipped, never followed. If the copy
+/// fails, what was copied so far is removed again.
 pub async fn upload_tree(
+    sftp: &SftpSession,
+    local: &Path,
+    remote: &str,
+    progress: impl FnMut(u64),
+) -> Result<TreeStats> {
+    if sftp.try_exists(remote).await.unwrap_or(false) {
+        anyhow::bail!("{remote} already exists on the server; not overwritten");
+    }
+    let part = format!("{}{}", remote.trim_end_matches('/'), part_suffix());
+    let result = match send_tree(sftp, local, &part, progress).await {
+        Ok(stats) => sftp
+            .rename(part.as_str(), remote)
+            .await
+            .map(|()| stats)
+            .with_context(|| format!("creating {remote}")),
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = remove_tree(sftp, &part).await;
+    }
+    result
+}
+
+/// Delete a remote folder and everything in it. Symlinks are deleted, never
+/// followed.
+async fn remove_tree(sftp: &SftpSession, root: &str) -> Result<()> {
+    let mut dirs = vec![root.to_string()];
+    let mut next = 0;
+    while next < dirs.len() {
+        let dir = dirs[next].clone();
+        next += 1;
+        for e in list(sftp, &dir).await? {
+            let path = join_remote(&dir, &e.name);
+            if e.kind == EntryKind::Dir {
+                dirs.push(path);
+            } else {
+                sftp.remove_file(path).await?;
+            }
+        }
+    }
+    for dir in dirs.into_iter().rev() {
+        sftp.remove_dir(dir).await?;
+    }
+    Ok(())
+}
+
+async fn send_tree(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
     mut progress: impl FnMut(u64),
 ) -> Result<TreeStats> {
-    if sftp.try_exists(remote).await.unwrap_or(false) {
-        anyhow::bail!("{remote} already exists on the server; not overwritten");
-    }
     let mut stats = TreeStats::default();
     let mut stack = vec![(local.to_path_buf(), remote.to_string())];
     while let Some((src, dst)) = stack.pop() {
@@ -280,7 +388,7 @@ pub async fn upload_tree(
                 stack.push((e.path(), target));
             } else if meta.is_file() {
                 let base = stats.bytes;
-                stats.bytes += upload(sftp, &e.path(), &target, |n| progress(base + n)).await?;
+                stats.bytes += send(sftp, &e.path(), &target, |n| progress(base + n)).await?;
                 stats.files += 1;
             } else {
                 stats.skipped += 1;
@@ -292,16 +400,36 @@ pub async fn upload_tree(
 
 /// Copy the remote folder `remote` to the local path `local`, which must not
 /// exist yet. `progress` gets the bytes copied so far across all files.
-/// Symlinks and special files are skipped, never followed.
+/// Symlinks and special files are skipped, never followed. If the copy
+/// fails, what was copied so far is removed again.
 pub async fn download_tree(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    progress: impl FnMut(u64),
+) -> Result<TreeStats> {
+    if local.exists() {
+        anyhow::bail!("{} already exists; not overwritten", local.display());
+    }
+    let part = local_part(local);
+    let result = match fetch_tree(sftp, remote, &part, progress).await {
+        Ok(stats) => std::fs::rename(&part, local)
+            .map(|()| stats)
+            .with_context(|| format!("creating {}", local.display())),
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&part);
+    }
+    result
+}
+
+async fn fetch_tree(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
     mut progress: impl FnMut(u64),
 ) -> Result<TreeStats> {
-    if local.exists() {
-        anyhow::bail!("{} already exists; not overwritten", local.display());
-    }
     let mut stats = TreeStats::default();
     let mut stack = vec![(remote.to_string(), local.to_path_buf())];
     while let Some((src, dst)) = stack.pop() {
@@ -318,7 +446,7 @@ pub async fn download_tree(
                 EntryKind::Dir => stack.push((from, to)),
                 EntryKind::File => {
                     let base = stats.bytes;
-                    stats.bytes += download(sftp, &from, &to, |n| progress(base + n)).await?;
+                    stats.bytes += fetch(sftp, &from, &to, |n| progress(base + n)).await?;
                     stats.files += 1;
                 }
                 _ => stats.skipped += 1,
@@ -401,14 +529,18 @@ fn which(program: &str) -> bool {
 
 /// Download `remote` to a private temporary file, open it in the local
 /// editor, and write it back if it changed. A file that does not exist yet
-/// starts empty and is created only if something was written.
+/// starts empty and is created only if something was written. If the edited
+/// text cannot be written back, the local copy is kept and the error says where.
 pub async fn edit_remote(
     sftp: &SftpSession,
     remote: &str,
     editor: &[String],
 ) -> Result<EditOutcome> {
     let (program, args) = editor.split_first().context("no editor configured")?;
-    let exists = sftp.try_exists(remote).await.unwrap_or(false);
+    let exists = sftp
+        .try_exists(remote)
+        .await
+        .with_context(|| format!("opening {remote}"))?;
     let original = if exists {
         sftp.read(remote)
             .await
@@ -461,6 +593,17 @@ pub async fn edit_remote(
         })
     }
     .await;
+    if let Err(e) = result {
+        // Never throw away what the user typed.
+        if std::fs::read(&local).is_ok_and(|now| now != original) {
+            return Err(e.context(format!(
+                "{remote} was not saved; your edited copy is kept at {}",
+                local.display()
+            )));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
     let _ = std::fs::remove_dir_all(&dir);
     result
 }

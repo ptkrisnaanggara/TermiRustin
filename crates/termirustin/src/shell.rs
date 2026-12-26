@@ -74,6 +74,11 @@ pub async fn interactive(
             msg = channel.wait() => {
                 match msg {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if let Some(h) = &history {
+                            for line in capture.output(&data) {
+                                let _ = h.push(&line);
+                            }
+                        }
                         stdout.write_all(&data)?;
                         stdout.flush()?;
                         if let Some(r) = recorder.as_mut() {

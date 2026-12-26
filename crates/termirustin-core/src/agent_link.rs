@@ -62,9 +62,10 @@ impl Request {
         let marker = format!("TRZ{}", crypto::to_hex(&crypto::random::<6>()));
         // One line, so the shell echoes nothing between the markers; `eval`
         // keeps multi-line commands and `cd` working as typed. A leading
-        // space keeps the line out of most shells' history.
+        // space keeps the line out of most shells' history. The end marker
+        // starts on a new line even if the output does not end with one.
         let line = format!(
-            " printf '%s_B\\n' {marker}; eval {cmd}; printf '%s_E%d\\n' {marker} $?\n",
+            " printf '%s_B\\n' {marker}; eval {cmd}; printf '\\n%s_E%d\\n' {marker} $?\n",
             cmd = crate::keys::shell_quote(self.command.trim_end())
         );
         (
@@ -74,6 +75,9 @@ impl Request {
                 end: format!("{marker}_E"),
                 reply: Some(self.reply),
                 buf: Vec::new(),
+                started: false,
+                scanned: 0,
+                truncated: false,
             },
         )
     }
@@ -83,7 +87,14 @@ pub struct Pending {
     begin: String,
     end: String,
     reply: Option<oneshot::Sender<Reply>>,
+    /// Output so far: before `started`, everything since the command was
+    /// typed; after it, only what the command printed.
     buf: Vec<u8>,
+    started: bool,
+    /// `buf` holds no end marker before this offset.
+    scanned: usize,
+    /// The start of a very long output was dropped.
+    truncated: bool,
 }
 
 impl Pending {
@@ -91,42 +102,68 @@ impl Pending {
     /// finished (they belong to the next command), or None while running.
     fn feed(&mut self, data: &[u8]) -> Option<Vec<u8>> {
         self.buf.extend_from_slice(data);
-        let text = String::from_utf8_lossy(&self.buf).into_owned();
-        let start = find_line(&text, &self.begin)?;
-        let end_at = find_line(&text[start..], &self.end).map(|e| start + e)?;
-        let after_end = &text[end_at + self.end.len()..];
-        let newline = after_end.find('\n')?;
-        let code: Option<i32> = after_end[..newline].trim().parse().ok();
-        let body_start = text[start..]
-            .find('\n')
-            .map(|i| start + i + 1)
-            .unwrap_or(end_at);
-        let body = &text[body_start.min(end_at)..end_at];
-        let output = crate::recording::strip_ansi(body)
+        if !self.started {
+            let Some(at) = find_line(&self.buf, 0, self.begin.as_bytes()) else {
+                drop_front(&mut self.buf, MAX_OUTPUT);
+                return None;
+            };
+            let newline = self.buf[at..].iter().position(|b| *b == b'\n')?;
+            self.buf.drain(..at + newline + 1);
+            self.started = true;
+        }
+        let Some(end_at) = find_line(&self.buf, self.scanned, self.end.as_bytes()) else {
+            // Keep memory bounded; the end of the output is what matters.
+            self.truncated |= drop_front(&mut self.buf, MAX_OUTPUT);
+            self.scanned = self.buf.len().saturating_sub(self.end.len());
+            return None;
+        };
+        self.scanned = end_at;
+        let after = end_at + self.end.len();
+        let newline = self.buf[after..].iter().position(|b| *b == b'\n')?;
+        let code: Option<i32> = String::from_utf8_lossy(&self.buf[after..after + newline])
+            .trim()
+            .parse()
+            .ok();
+        let output = crate::recording::strip_ansi(&String::from_utf8_lossy(&self.buf[..end_at]))
             .replace('\r', "")
             .trim_end_matches('\n')
             .to_string();
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(Reply {
-                output: truncate(output),
+                output: truncate(output, self.truncated),
                 exit_code: code,
                 error: None,
                 tab: None,
             });
         }
-        let rest_start = end_at + self.end.len() + newline + 1;
-        Some(text.as_bytes()[rest_start.min(text.len())..].to_vec())
+        Some(self.buf[after + newline + 1..].to_vec())
     }
 }
 
-/// Position of `marker` at the start of a line (after optional escape
-/// sequences or carriage returns), as printed by the command, not as echoed.
-fn find_line(text: &str, marker: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(i) = text[from..].find(marker) {
+/// Once `buf` holds more than twice `keep` bytes, keep only the last `keep`.
+fn drop_front(buf: &mut Vec<u8>, keep: usize) -> bool {
+    let long = buf.len() > 2 * keep;
+    if long {
+        buf.drain(..buf.len() - keep);
+    }
+    long
+}
+
+/// Position, at or after `from`, of `marker` at the start of a line (after
+/// optional escape sequences or carriage returns), as printed by the command,
+/// not as echoed.
+fn find_line(buf: &[u8], mut from: usize, marker: &[u8]) -> Option<usize> {
+    while let Some(i) = buf
+        .get(from..)?
+        .windows(marker.len())
+        .position(|w| w == marker)
+    {
         let at = from + i;
-        let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
-        let prefix = crate::recording::strip_ansi(&text[line_start..at]);
+        let line_start = buf[..at]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |n| n + 1);
+        let prefix = crate::recording::strip_ansi(&String::from_utf8_lossy(&buf[line_start..at]));
         if prefix.trim_matches('\r').is_empty() {
             return Some(at);
         }
@@ -135,26 +172,21 @@ fn find_line(text: &str, marker: &str) -> Option<usize> {
     None
 }
 
-fn truncate(mut s: String) -> String {
-    if s.len() > MAX_OUTPUT {
-        let mut cut = s.len() - MAX_OUTPUT;
-        while !s.is_char_boundary(cut) {
-            cut += 1;
-        }
-        s = format!("[… output truncated …]\n{}", &s[cut..]);
+fn truncate(s: String, already: bool) -> String {
+    let mut cut = s.len().saturating_sub(MAX_OUTPUT);
+    if cut == 0 && !already {
+        return s;
     }
-    s
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("[… output truncated …]\n{}", &s[cut..])
 }
 
 /// Pass shell output to the agent commands waiting in a tab.
 pub fn on_output(pending: &mut Vec<Pending>, data: &[u8]) {
     let mut data = data.to_vec();
     while let Some(first) = pending.first_mut() {
-        if first.buf.len() > 4 * MAX_OUTPUT {
-            // Keep memory bounded for commands with huge output.
-            let keep = first.buf.split_off(first.buf.len() - 2 * MAX_OUTPUT);
-            first.buf = keep;
-        }
         match first.feed(&data) {
             Some(rest) => {
                 pending.remove(0);
@@ -402,6 +434,38 @@ mod tests {
         assert_eq!(rx1.try_recv().unwrap().output, "one");
         let r2 = rx2.try_recv().unwrap();
         assert_eq!((r2.output.as_str(), r2.exit_code), ("two", Some(1)));
+    }
+
+    #[test]
+    fn output_without_final_newline_finishes() {
+        let (typed, p, mut rx) = pending();
+        assert!(String::from_utf8(typed).unwrap().contains(r"'\n%s_E%d\n'"));
+        let m = p.begin.trim_end_matches("_B").to_string();
+        let mut list = vec![p];
+        // Byte by byte: markers may be split anywhere.
+        for b in format!("{m}_B\r\nhello\r\n{m}_E0\r\n$ ").bytes() {
+            on_output(&mut list, &[b]);
+        }
+        assert!(list.is_empty());
+        assert_eq!(rx.try_recv().unwrap().output, "hello");
+    }
+
+    #[test]
+    fn huge_output_finishes_truncated() {
+        let (_, p, mut rx) = pending();
+        let m = p.begin.trim_end_matches("_B").to_string();
+        let mut list = vec![p];
+        on_output(&mut list, format!("{m}_B\r\n").as_bytes());
+        let chunk = "0123456789abcde\n".repeat(2048);
+        for _ in 0..8 * 1024 * 1024 / chunk.len() {
+            on_output(&mut list, chunk.as_bytes());
+        }
+        on_output(&mut list, format!("last\r\n{m}_E3\r\n").as_bytes());
+        let r = rx.try_recv().unwrap();
+        assert_eq!(r.exit_code, Some(3));
+        assert!(r.output.starts_with("[… output truncated"));
+        assert!(r.output.ends_with("last"));
+        assert!(r.output.len() < MAX_OUTPUT + 100);
     }
 
     #[test]

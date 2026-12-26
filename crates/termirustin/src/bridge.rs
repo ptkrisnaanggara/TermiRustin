@@ -368,7 +368,10 @@ impl Bridge {
         let name = str_arg(args, "connection")?;
         let conn = allowed_connection(name)?;
         let store = Store::load_default()?;
-        if let Some(s) = self.sessions.get(name) {
+        // Reconnect when the connection dropped or the profile changed.
+        if let Some(s) = self.sessions.get(name)
+            && s.serves(&conn, &store)
+        {
             return Ok(s.clone());
         }
         let opts = ConnectOptions {

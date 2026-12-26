@@ -102,18 +102,39 @@ pub fn placeholders(command: &str) -> Vec<String> {
     out
 }
 
-/// Fill `{{name}}` placeholders. Unfilled placeholders are an error.
+/// Fill `{{name}}` placeholders (spaces inside the braces are ignored, as in
+/// [`placeholders`]). Unfilled placeholders are an error. Values are inserted
+/// as they are, even if they contain braces.
 pub fn render(command: &str, vars: &[(String, String)]) -> Result<String> {
-    let mut out = command.to_string();
-    for (k, v) in vars {
-        out = out.replace(&format!("{{{{{k}}}}}"), v);
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else { break };
+        out.push_str(&rest[..start]);
+        let name = after[..end].trim();
+        if name.is_empty() {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        } else {
+            match vars.iter().find(|(k, _)| k.trim() == name) {
+                Some((_, v)) => out.push_str(v),
+                None => bail!("missing value for placeholder '{name}' (pass it as {name}=VALUE)"),
+            }
+        }
+        rest = &after[end + 2..];
     }
-    if let Some(start) = out.find("{{") {
-        let rest = &out[start + 2..];
-        let name = rest.split("}}").next().unwrap_or(rest);
-        bail!("missing value for placeholder '{name}' (pass it as {name}=VALUE)");
-    }
+    out.push_str(rest);
     Ok(out)
+}
+
+/// Text to type at a prompt without running it. Several lines are safe only
+/// as a bracketed paste, which the shell must have turned on; None if not.
+pub fn insertable(text: &str, bracketed_paste: bool) -> Option<String> {
+    let text = text.trim_end_matches(['\r', '\n']);
+    if !text.contains(['\r', '\n']) {
+        return Some(text.to_string());
+    }
+    bracketed_paste.then(|| format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")))
 }
 
 /// Command history, one file per connection under the data directory.
@@ -204,17 +225,48 @@ impl History {
 /// Reconstructs command lines from keystrokes sent to an interactive shell.
 /// Lines edited with cursor keys or completed with Tab are dropped rather
 /// than recorded wrong.
+///
+/// A line counts only if the server echoed it. Passwords typed at a `sudo`
+/// or `mysql -p` prompt are not echoed, so they never reach the history.
+/// When in doubt (e.g. the echo is redrawn beyond recognition) the line is
+/// dropped.
 #[derive(Default)]
 pub struct LineCapture {
     line: String,
     dirty: bool,
     in_escape: bool,
+    /// Something was typed since the last Enter.
+    typing: bool,
+    /// The prompt in front of the current line asks for a secret.
+    secret: bool,
+    /// Server output on the current row, before typing started.
+    row: Vec<u8>,
+    /// Server output since the current line was started.
+    echo: Vec<u8>,
+    /// Entered lines whose echo has not been seen yet.
+    waiting: Vec<Unconfirmed>,
+}
+
+struct Unconfirmed {
+    line: String,
+    echo: Vec<u8>,
+    /// Give up after this many more line breaks from the server.
+    newlines: usize,
+}
+
+const ROW_LIMIT: usize = 1024;
+const ECHO_LIMIT: usize = 16 * 1024;
+
+fn push_tail(buf: &mut Vec<u8>, data: &[u8], limit: usize) {
+    buf.extend_from_slice(data);
+    if buf.len() > limit {
+        buf.drain(..buf.len() - limit);
+    }
 }
 
 impl LineCapture {
-    /// Feed typed bytes; returns completed command lines.
+    /// Feed typed bytes; returns completed command lines already echoed.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        let mut done = Vec::new();
         for ch in String::from_utf8_lossy(bytes).chars() {
             if self.in_escape {
                 // Any escape sequence (arrows, Home, …) means the line was
@@ -224,13 +276,21 @@ impl LineCapture {
                 }
                 continue;
             }
+            if !self.typing && !matches!(ch, '\r' | '\n') {
+                self.typing = true;
+                self.secret = asks_for_secret(&self.row);
+                self.echo.clear();
+            }
             match ch {
                 '\r' | '\n' => {
-                    if !self.dirty && !self.line.trim().is_empty() {
-                        done.push(self.line.clone());
+                    if !self.dirty && !self.secret && !self.line.trim().is_empty() {
+                        self.waiting.push(Unconfirmed {
+                            line: self.line.clone(),
+                            echo: std::mem::take(&mut self.echo),
+                            newlines: self.waiting.len() + 1,
+                        });
                     }
-                    self.line.clear();
-                    self.dirty = false;
+                    self.reset();
                 }
                 '\x1b' => {
                     self.in_escape = true;
@@ -239,18 +299,135 @@ impl LineCapture {
                 '\x7f' | '\x08' => {
                     self.line.pop();
                 }
-                '\x03' | '\x04' | '\x15' => {
-                    // Ctrl-C / Ctrl-D / Ctrl-U: line abandoned
-                    self.line.clear();
-                    self.dirty = false;
-                }
+                // Ctrl-C / Ctrl-D / Ctrl-U: line abandoned
+                '\x03' | '\x04' | '\x15' => self.reset(),
                 '\t' => self.dirty = true,
                 c if c.is_control() => self.dirty = true,
                 c => self.line.push(c),
             }
         }
+        self.confirmed()
+    }
+
+    /// Text was put at the prompt without being typed: what follows is only
+    /// part of a command, so the line is not recorded.
+    pub fn inserted(&mut self) {
+        self.typing = true;
+        self.dirty = true;
+    }
+
+    /// Feed server output; returns entered lines whose echo has now arrived.
+    pub fn output(&mut self, data: &[u8]) -> Vec<String> {
+        match data.iter().rposition(|b| *b == b'\n') {
+            Some(i) => {
+                self.row.clear();
+                push_tail(&mut self.row, &data[i + 1..], ROW_LIMIT);
+            }
+            None => push_tail(&mut self.row, data, ROW_LIMIT),
+        }
+        if self.typing {
+            push_tail(&mut self.echo, data, ECHO_LIMIT);
+        }
+        for w in &mut self.waiting {
+            let mut take = 0;
+            for b in data {
+                if w.newlines == 0 {
+                    break;
+                }
+                take += 1;
+                if *b == b'\n' {
+                    w.newlines -= 1;
+                }
+            }
+            push_tail(&mut w.echo, &data[..take], ECHO_LIMIT);
+        }
+        self.confirmed()
+    }
+
+    fn reset(&mut self) {
+        self.line.clear();
+        self.echo.clear();
+        self.dirty = false;
+        self.typing = false;
+        self.secret = false;
+    }
+
+    fn confirmed(&mut self) -> Vec<String> {
+        let mut done = Vec::new();
+        self.waiting.retain(|w| {
+            if echoed(&w.echo, &w.line) {
+                done.push(w.line.clone());
+                return false;
+            }
+            w.newlines > 0
+        });
         done
     }
+}
+
+fn asks_for_secret(row: &[u8]) -> bool {
+    let row = String::from_utf8_lossy(row).to_lowercase();
+    ["password", "passphrase", "passcode", "passwd"]
+        .iter()
+        .any(|w| row.contains(w))
+}
+
+/// Whether `line` shows up in the terminal output `echo`.
+fn echoed(echo: &[u8], line: &str) -> bool {
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect()
+    };
+    let text = String::from_utf8_lossy(echo);
+    let want = line.trim();
+    let squashed = squash(want);
+    text.split('\n').any(|row| {
+        // The second form still matches a long line the shell wrapped.
+        render_row(row).contains(want)
+            || squash(&crate::recording::strip_ansi(row)).contains(&squashed)
+    })
+}
+
+/// What one row looks like after backspaces, cursor moves and erasures.
+fn render_row(row: &str) -> String {
+    let mut cells: Vec<char> = Vec::new();
+    let mut cur = 0usize;
+    let mut chars = row.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x08' => cur = cur.saturating_sub(1),
+            '\r' => cur = 0,
+            '\x1b' => {
+                if chars.next() != Some('[') {
+                    continue;
+                }
+                let mut arg = String::new();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        let n = arg.parse::<usize>().unwrap_or(1).clamp(1, ECHO_LIMIT);
+                        match c {
+                            'C' => cur = (cur + n).min(ECHO_LIMIT),
+                            'D' => cur = cur.saturating_sub(n),
+                            'K' if arg.is_empty() || arg == "0" => cells.truncate(cur),
+                            _ => {}
+                        }
+                        break;
+                    }
+                    arg.push(c);
+                }
+            }
+            c if c.is_control() => {}
+            c => {
+                if cells.len() <= cur {
+                    cells.resize(cur + 1, ' ');
+                }
+                cells[cur] = c;
+                cur += 1;
+            }
+        }
+    }
+    cells.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -278,6 +455,25 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("file")
+        );
+    }
+
+    #[test]
+    fn render_spaces_and_braces_in_values() {
+        let vars = vec![("file".to_string(), "{{x}}".to_string())];
+        assert_eq!(
+            render("tail {{ file }} {{", &vars).unwrap(),
+            "tail {{x}} {{"
+        );
+    }
+
+    #[test]
+    fn inserting_never_runs() {
+        assert_eq!(insertable("ls\n", false).unwrap(), "ls");
+        assert_eq!(insertable("a\nb", false), None);
+        assert_eq!(
+            insertable("a\nb\x1b[201~", true).unwrap(),
+            "\x1b[200~a\nb[201~\x1b[201~"
         );
     }
 
@@ -321,20 +517,77 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Type into a shell that echoes with a slight delay.
+    fn typed(c: &mut LineCapture, keys: &[u8], echo: &[u8]) -> Vec<String> {
+        let mut out = c.feed(keys);
+        out.extend(c.output(echo));
+        out
+    }
+
     #[test]
     fn line_capture() {
         let mut c = LineCapture::default();
-        assert_eq!(c.feed(b"ls -la\r"), vec!["ls -la"]);
-        assert_eq!(c.feed(b"gti\x7f\x7fit status\r"), vec!["git status"]);
+        c.output(b"$ ");
+        assert_eq!(typed(&mut c, b"ls -la\r", b"ls -la\r\n"), vec!["ls -la"]);
+        assert_eq!(
+            typed(
+                &mut c,
+                b"gti\x7f\x7fit status\r",
+                b"gti\x08\x1b[K\x08\x1b[Kit status\r\n"
+            ),
+            vec!["git status"]
+        );
         assert!(
-            c.feed(b"ec\tho\r").is_empty(),
+            typed(&mut c, b"ec\tho\r", b"echo\r\n").is_empty(),
             "tab completion is not trusted"
         );
         assert!(
-            c.feed(b"\x1b[Ax\r").is_empty(),
+            typed(&mut c, b"\x1b[Ax\r", b"lsx\r\n").is_empty(),
             "history recall is not trusted"
         );
-        assert!(c.feed(b"rm -rf /tmp/x\x03").is_empty());
-        assert_eq!(c.feed(b"echo \xc3\xa9\r"), vec!["echo é"]);
+        assert!(typed(&mut c, b"rm -rf /tmp/x\x03", b"rm -rf /tmp/x^C\r\n").is_empty());
+        // Echo that arrives before Enter, key by key, with colors.
+        assert!(typed(&mut c, b"l", b"\x1b[31ml\x1b[0m").is_empty());
+        assert!(typed(&mut c, b"s", b"\x08\x1b[32mls\x1b[0m").is_empty());
+        assert_eq!(c.feed(b"\r"), vec!["ls"]);
+        c.output(b"\r\n$ ");
+        // A long line wrapped by the shell, and two lines typed ahead.
+        assert_eq!(
+            typed(&mut c, b"echo aaaa bbbb\r", b"echo aaaa \rbbbb\r\n"),
+            vec!["echo aaaa bbbb"]
+        );
+        assert_eq!(
+            typed(&mut c, b"uptime\rdf -h\r", b"uptime\r\ndf -h\r\n"),
+            vec!["uptime", "df -h"]
+        );
+    }
+
+    #[test]
+    fn passwords_are_never_captured() {
+        let mut c = LineCapture::default();
+        c.output(b"$ ");
+        assert_eq!(typed(&mut c, b"sudo id\r", b"sudo id\r\n").len(), 1);
+        c.output(b"[sudo] password for me: ");
+        assert!(typed(&mut c, b"Hunter2\r", b"\r\n").is_empty());
+        assert!(c.output(b"uid=0(root) Hunter2\r\n$ ").is_empty());
+        // An unusual prompt: only the missing echo gives it away.
+        c.output(b"Kata sandi: ");
+        assert!(typed(&mut c, b"Hunter2\r", b"\r\nok\r\n$ ").is_empty());
+        // Masked with stars.
+        c.output(b"Token: ");
+        assert!(typed(&mut c, b"Hunter2\r", b"*******\r\n$ ").is_empty());
+        // Even a prompt that echoes, if it asks for a password.
+        c.output(b"Password: ");
+        assert!(typed(&mut c, b"Hunter2\r", b"Hunter2\r\n$ ").is_empty());
+        assert_eq!(typed(&mut c, b"ls\r", b"ls\r\n"), vec!["ls"]);
+    }
+
+    #[test]
+    fn unicode_line_capture() {
+        let mut c = LineCapture::default();
+        assert_eq!(
+            typed(&mut c, b"echo \xc3\xa9\r", b"echo \xc3\xa9\r\n"),
+            vec!["echo é"]
+        );
     }
 }

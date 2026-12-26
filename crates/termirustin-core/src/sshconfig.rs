@@ -1,7 +1,7 @@
 //! Import hosts from an OpenSSH `~/.ssh/config` file.
 //!
-//! Only concrete `Host` entries become connections; wildcard patterns are
-//! used as defaults (`Host *`) or skipped. `Include` and `Match` are not
+//! Only concrete `Host` entries become connections; wildcard blocks supply
+//! options to the hosts they match. `Include` and `Match` are not
 //! followed.
 
 use std::path::PathBuf;
@@ -67,43 +67,99 @@ pub fn parse(text: &str) -> Vec<Connection> {
             "identityfile" => {
                 target.identity_file.get_or_insert(value);
             }
-            "proxyjump" if !value.eq_ignore_ascii_case("none") => {
+            "proxyjump" => {
                 target.proxy_jump.get_or_insert(value);
             }
             _ => {}
         }
     }
 
-    // Options from `Host *` blocks apply to every host that leaves them unset.
-    let mut defaults = global;
-    for b in blocks
-        .iter()
-        .filter(|b| b.patterns.iter().any(|p| p == "*"))
-    {
-        merge(&mut defaults, b);
+    let mut out: Vec<Connection> = Vec::new();
+    for alias in blocks.iter().flat_map(|b| &b.patterns) {
+        if is_pattern(alias) || out.iter().any(|c| c.name == *alias) {
+            continue;
+        }
+        // As in OpenSSH: every matching block applies, in file order, and
+        // the first value given for an option wins.
+        let mut eff = global.clone();
+        for b in blocks.iter().filter(|b| applies(&b.patterns, alias)) {
+            merge(&mut eff, b);
+        }
+        let host = match &eff.host_name {
+            Some(h) => expand(h, &[('h', alias)]),
+            None => alias.clone(),
+        };
+        let user = eff.user.clone().unwrap_or_else(default_user);
+        let home = crate::paths::home_dir().unwrap_or_default();
+        let mut conn = Connection::new(alias.clone(), host.clone(), user.clone());
+        conn.port = eff.port.unwrap_or(22);
+        conn.identity_file = eff
+            .identity_file
+            .as_deref()
+            .filter(|f| !f.eq_ignore_ascii_case("none"))
+            .map(|f| {
+                expand_tilde(&expand(
+                    f,
+                    &[
+                        ('h', &host),
+                        ('n', alias),
+                        ('r', &user),
+                        ('u', &default_user()),
+                        ('d', &home.to_string_lossy()),
+                    ],
+                ))
+            });
+        conn.proxy_jump = eff
+            .proxy_jump
+            .clone()
+            .filter(|j| !j.eq_ignore_ascii_case("none"));
+        conn.group = Some("ssh-config".into());
+        out.push(conn);
     }
+    out
+}
 
-    let mut out = Vec::new();
-    for b in &blocks {
-        for pat in &b.patterns {
-            if is_pattern(pat) {
-                continue;
-            }
-            let mut eff = b.clone();
-            merge(&mut eff, &defaults);
-            let mut conn = Connection::new(
-                pat.clone(),
-                eff.host_name.clone().unwrap_or_else(|| pat.clone()),
-                eff.user.clone().unwrap_or_else(default_user),
-            );
-            conn.port = eff.port.unwrap_or(22);
-            conn.identity_file = eff.identity_file.as_deref().map(expand_tilde);
-            conn.proxy_jump = eff.proxy_jump.clone();
-            conn.group = Some("ssh-config".into());
-            out.push(conn);
+/// Replace `%x` tokens; `%%` is a percent sign, unknown tokens stay.
+fn expand(value: &str, tokens: &[(char, &str)]) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some(t) => match tokens.iter().find(|(k, _)| *k == t) {
+                Some((_, v)) => out.push_str(v),
+                None => out.extend(['%', t]),
+            },
+            None => out.push('%'),
         }
     }
     out
+}
+
+/// Whether a `Host` line applies: some pattern matches and no `!` one does.
+fn applies(patterns: &[String], host: &str) -> bool {
+    let hit = |p: &str| {
+        wildcard(
+            &p.chars().collect::<Vec<_>>(),
+            &host.chars().collect::<Vec<_>>(),
+        )
+    };
+    !patterns.iter().filter_map(|p| p.strip_prefix('!')).any(hit)
+        && patterns.iter().any(|p| !p.starts_with('!') && hit(p))
+}
+
+fn wildcard(p: &[char], s: &[char]) -> bool {
+    match (p.first(), s.first()) {
+        (None, None) => true,
+        (Some('*'), _) => wildcard(&p[1..], s) || (!s.is_empty() && wildcard(p, &s[1..])),
+        (Some('?'), Some(_)) => wildcard(&p[1..], &s[1..]),
+        (Some(a), Some(b)) if a == b => wildcard(&p[1..], &s[1..]),
+        _ => false,
+    }
 }
 
 /// Read and parse `~/.ssh/config`.
@@ -198,8 +254,27 @@ Host *
 
         let db = &conns[3];
         assert_eq!(db.host, "10.0.1.9");
-        assert_eq!(db.user, "postgres");
+        // Same answer as `ssh -G db` with this file.
+        assert_eq!(db.user, "fallback");
         assert_eq!(db.proxy_jump.as_deref(), Some("bastion"));
         assert_eq!(db.port, 22);
+    }
+
+    #[test]
+    fn openssh_precedence_and_tokens() {
+        let conns = parse(
+            "Host *\n User first\nHost web\n HostName %h.example.com\n User second\n \
+             IdentityFile /keys/%r-%n\n ProxyJump none\nHost w* !web\n Port 1\nHost we?\n Port 2\n \
+             ProxyJump bastion\n",
+        );
+        assert_eq!(conns.len(), 1);
+        let c = &conns[0];
+        assert_eq!(
+            (c.host.as_str(), c.user.as_str()),
+            ("web.example.com", "first")
+        );
+        assert_eq!(c.port, 2);
+        assert_eq!(c.identity_file, Some(PathBuf::from("/keys/first-web")));
+        assert_eq!(c.proxy_jump, None);
     }
 }

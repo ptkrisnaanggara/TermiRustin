@@ -56,13 +56,17 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// The remote command that appends `pubkey` to `~/.ssh/authorized_keys`
-/// unless it is already there, with the permissions sshd requires.
+/// unless it is already there, with the permissions sshd requires. A file
+/// that does not end with a newline gets one first, so the new key is never
+/// glued to the last one.
 pub fn install_command(pubkey: &str) -> String {
     let q = shell_quote(pubkey.trim());
     format!(
         "umask 077 && mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && \
          chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && \
-         (grep -qxF {q} ~/.ssh/authorized_keys || printf '%s\\n' {q} >> ~/.ssh/authorized_keys)"
+         (grep -qxF {q} ~/.ssh/authorized_keys || {{ \
+         {{ [ -z \"$(tail -c 1 ~/.ssh/authorized_keys)\" ] || echo >> ~/.ssh/authorized_keys; }} && \
+         printf '%s\\n' {q} >> ~/.ssh/authorized_keys; }})"
     )
 }
 
@@ -98,6 +102,30 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_keeps_existing_keys_intact() {
+        let home = std::env::temp_dir().join(format!("trs-install-{}", std::process::id()));
+        let file = home.join(".ssh/authorized_keys");
+        let run = |key: &str| {
+            let ok = std::process::Command::new("sh")
+                .args(["-c", &install_command(key)])
+                .env("HOME", &home)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            std::fs::read_to_string(&file).unwrap()
+        };
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(run("ssh-ed25519 A a"), "ssh-ed25519 A a\n");
+        std::fs::write(&file, "ssh-ed25519 OLD old").unwrap();
+        let both = "ssh-ed25519 OLD old\nssh-ed25519 A a\n";
+        assert_eq!(run("ssh-ed25519 A a"), both);
+        assert_eq!(run("ssh-ed25519 A a"), both, "not added twice");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -3,11 +3,13 @@
 //! * Host keys are checked against `~/.ssh/known_hosts`. An unknown key is
 //!   accepted only if the [`Prompter`] confirms it (or the policy says so),
 //!   and a changed key is always refused.
-//! * Authentication tries, in order: the ssh-agent, the profile's identity
-//!   file (or the default keys in `~/.ssh`), then a password from the prompter.
+//! * Authentication tries, in order: the profile's key (from the ssh-agent or
+//!   its file), the other keys in the agent (or, without a profile key, the
+//!   agent and then the default keys in `~/.ssh`), then a password.
 //! * Jump hosts (`ProxyJump`) are tunnelled through `direct-tcpip` channels.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -102,6 +104,53 @@ impl ExecOutput {
     }
 }
 
+/// Passes questions on and remembers when one was asked, so the time a
+/// person takes to answer does not count as connection time.
+struct TimedPrompter {
+    inner: Arc<dyn Prompter>,
+    asking: AtomicBool,
+    asked: AtomicBool,
+}
+
+impl TimedPrompter {
+    fn new(inner: Arc<dyn Prompter>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            asking: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+        })
+    }
+
+    /// Run `fut` for at most `limit`, starting over after each question.
+    /// None when the time is up.
+    async fn limit<T>(&self, limit: Duration, fut: impl Future<Output = T>) -> Option<T> {
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            if let Ok(done) = tokio::time::timeout(limit, &mut fut).await {
+                return Some(done);
+            }
+            if !self.asked.swap(false, Ordering::SeqCst) && !self.asking.load(Ordering::SeqCst) {
+                return None;
+            }
+        }
+    }
+}
+
+impl Prompter for TimedPrompter {
+    fn secret(&self, prompt: &str) -> Option<String> {
+        self.inner.secret(prompt)
+    }
+    fn confirm_host_key(&self, host: &str, port: u16, algorithm: &str, fingerprint: &str) -> bool {
+        self.asking.store(true, Ordering::SeqCst);
+        let ok = self
+            .inner
+            .confirm_host_key(host, port, algorithm, fingerprint);
+        self.asked.store(true, Ordering::SeqCst);
+        self.asking.store(false, Ordering::SeqCst);
+        ok
+    }
+}
+
 struct Handler {
     host: String,
     port: u16,
@@ -184,6 +233,19 @@ pub struct SshSession {
     /// Jump-host sessions that carry this one; kept alive as long as it is.
     _jumps: Vec<SshSession>,
     pub label: String,
+    /// The servers this connection goes through, the target last.
+    route: Vec<Hop>,
+}
+
+/// Host, port and user.
+type Hop = (String, u16, String);
+
+fn route(conn: &Connection, store: &Store) -> Result<Vec<Hop>> {
+    Ok(resolve_jumps(conn, store)?
+        .iter()
+        .chain(std::iter::once(conn))
+        .map(|c| (c.host.clone(), c.port, c.user.clone()))
+        .collect())
 }
 
 impl SshSession {
@@ -205,6 +267,7 @@ impl SshSession {
         }
         let mut last = chain.pop().expect("at least one hop");
         last._jumps = chain;
+        last.route = route(conn, store)?;
         Ok(last)
     }
 
@@ -240,12 +303,13 @@ impl SshSession {
         opts: &ConnectOptions,
         prompter: Arc<dyn Prompter>,
     ) -> Result<Self> {
-        let (handler, rejection) = Self::handler(conn, opts, prompter.clone());
+        let timed = TimedPrompter::new(prompter.clone());
+        let (handler, rejection) = Self::handler(conn, opts, timed.clone());
         let fut = client::connect(Self::config(opts), (conn.host.as_str(), conn.port), handler);
-        let handle = match tokio::time::timeout(opts.connect_timeout, fut).await {
-            Err(_) => bail!("timed out connecting to {}", conn.destination()),
-            Ok(Err(e)) => return Err(explain(e, &rejection, conn)),
-            Ok(Ok(h)) => h,
+        let handle = match timed.limit(opts.connect_timeout, fut).await {
+            None => bail!("timed out connecting to {}", conn.destination()),
+            Some(Err(e)) => return Err(explain(e, &rejection, conn)),
+            Some(Ok(h)) => h,
         };
         Self::finish(handle, conn, opts, prompter).await
     }
@@ -256,10 +320,22 @@ impl SshSession {
         opts: &ConnectOptions,
         prompter: Arc<dyn Prompter>,
     ) -> Result<Self> {
-        let channel = jump
-            .handle
-            .channel_open_direct_tcpip(conn.host.clone(), conn.port as u32, "127.0.0.1", 0)
+        let late = || {
+            anyhow!(
+                "timed out connecting to {} through {}",
+                conn.destination(),
+                jump.label
+            )
+        };
+        let open = jump.handle.channel_open_direct_tcpip(
+            conn.host.clone(),
+            conn.port as u32,
+            "127.0.0.1",
+            0,
+        );
+        let channel = tokio::time::timeout(opts.connect_timeout, open)
             .await
+            .map_err(|_| late())?
             .with_context(|| {
                 format!(
                     "{} could not open a tunnel to {}",
@@ -267,9 +343,13 @@ impl SshSession {
                     conn.destination()
                 )
             })?;
-        let (handler, rejection) = Self::handler(conn, opts, prompter.clone());
-        let handle = client::connect_stream(Self::config(opts), channel.into_stream(), handler)
+        let timed = TimedPrompter::new(prompter.clone());
+        let (handler, rejection) = Self::handler(conn, opts, timed.clone());
+        let fut = client::connect_stream(Self::config(opts), channel.into_stream(), handler);
+        let handle = timed
+            .limit(opts.connect_timeout, fut)
             .await
+            .ok_or_else(late)?
             .map_err(|e| explain(e, &rejection, conn))?;
         Self::finish(handle, conn, opts, prompter).await
     }
@@ -285,6 +365,7 @@ impl SshSession {
             handle,
             _jumps: Vec::new(),
             label: conn.destination(),
+            route: Vec::new(),
         })
     }
 
@@ -368,6 +449,13 @@ impl SshSession {
     /// Whether the connection has gone away.
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
+    }
+
+    /// Whether this open connection still leads to what `conn` says now. A
+    /// profile may have been edited since, and commands must never reach the
+    /// server it used to name.
+    pub fn serves(&self, conn: &Connection, store: &Store) -> bool {
+        !self.is_closed() && route(conn, store).is_ok_and(|r| r == self.route)
     }
 
     pub async fn close(self) -> Result<()> {
@@ -470,13 +558,23 @@ async fn authenticate(
         return Ok(());
     }
 
+    // With a key set in the profile, that key goes first (from the agent if it
+    // is there, so no passphrase is needed). Servers cut off a client after a
+    // few keys, so the agent's other keys must not use up the attempts.
+    let own = conn.identity_file.as_deref().and_then(public_half);
+    let has_own = conn.identity_file.is_some();
     if opts.use_agent
         && allows(&allowed, MethodKind::PublicKey)
-        && try_agent(handle, user, &mut allowed).await
+        && (own.is_some() || !has_own)
+        && try_agent(handle, user, &mut allowed, |k| {
+            own.as_ref().is_none_or(|o| o.key_data() == k.key_data())
+        })
+        .await
     {
         return Ok(());
     }
 
+    let mut key_error = None;
     if allows(&allowed, MethodKind::PublicKey) {
         let keys = match &conn.identity_file {
             Some(p) => vec![p.clone()],
@@ -492,7 +590,10 @@ async fn authenticate(
             let key = match load_key(&path, prompter) {
                 Ok(Some(k)) => k,
                 Ok(None) => continue,
-                Err(e) if conn.identity_file.is_some() => return Err(e),
+                Err(e) if has_own => {
+                    key_error = Some(e);
+                    continue;
+                }
                 Err(_) => continue,
             };
             let res = handle
@@ -509,12 +610,26 @@ async fn authenticate(
         }
     }
 
+    if has_own
+        && opts.use_agent
+        && allows(&allowed, MethodKind::PublicKey)
+        && try_agent(handle, user, &mut allowed, |k| {
+            own.as_ref().is_none_or(|o| o.key_data() != k.key_data())
+        })
+        .await
+    {
+        return Ok(());
+    }
+    if let Some(e) = key_error {
+        return Err(e);
+    }
+
     if allows(&allowed, MethodKind::Password) {
         for attempt in 0..3 {
             let prompt = if attempt == 0 {
                 format!("Password for {}: ", conn.destination())
             } else {
-                "Wrong password, try again: ".to_string()
+                format!("Wrong password for {}, try again: ", conn.destination())
             };
             let Some(password) = prompter.secret(&prompt) else {
                 bail!("authentication cancelled");
@@ -583,6 +698,18 @@ async fn keyboard_interactive(
     Ok(false)
 }
 
+/// The public key belonging to a private key file, without its passphrase.
+fn public_half(path: &Path) -> Option<PublicKey> {
+    std::fs::read_to_string(crate::keys::public_path(path))
+        .ok()
+        .and_then(|t| PublicKey::from_openssh(t.trim()).ok())
+        .or_else(|| {
+            let text = std::fs::read_to_string(path).ok()?;
+            let key = russh::keys::ssh_key::PrivateKey::from_openssh(text).ok()?;
+            Some(key.public_key().clone())
+        })
+}
+
 fn load_key(path: &Path, prompter: &dyn Prompter) -> Result<Option<russh::keys::PrivateKey>> {
     match russh::keys::load_secret_key(path, None) {
         Ok(k) => Ok(Some(k)),
@@ -631,7 +758,13 @@ async fn connect_agent() -> Option<DynAgent> {
     }
 }
 
-async fn try_agent(handle: &mut Handle<Handler>, user: &str, allowed: &mut Allowed) -> bool {
+/// Try the agent's keys that `wanted` accepts.
+async fn try_agent(
+    handle: &mut Handle<Handler>,
+    user: &str,
+    allowed: &mut Allowed,
+    wanted: impl Fn(&PublicKey) -> bool,
+) -> bool {
     let Some(mut agent) = connect_agent().await else {
         return false;
     };
@@ -646,6 +779,9 @@ async fn try_agent(handle: &mut Handle<Handler>, user: &str, allowed: &mut Allow
         .flatten();
     for id in identities {
         let key = id.public_key().into_owned();
+        if !wanted(&key) {
+            continue;
+        }
         if let Ok(res) = handle
             .authenticate_publickey_with(user, key, rsa_hash, &mut agent)
             .await
@@ -663,6 +799,47 @@ async fn try_agent(handle: &mut Handle<Handler>, user: &str, allowed: &mut Allow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn answering_does_not_count_as_connecting() {
+        struct Yes;
+        impl Prompter for Yes {
+            fn secret(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn confirm_host_key(&self, _: &str, _: u16, _: &str, _: &str) -> bool {
+                true
+            }
+        }
+        let limit = Duration::from_millis(100);
+        let p = TimedPrompter::new(Arc::new(Yes));
+        assert!(
+            p.limit(limit, std::future::pending::<()>()).await.is_none(),
+            "a silent server times out"
+        );
+        p.asking.store(true, Ordering::SeqCst);
+        let slow = async {
+            tokio::time::sleep(limit * 4).await;
+            p.asking.store(false, Ordering::SeqCst);
+            assert!(p.confirm_host_key("h", 22, "a", "f"));
+            tokio::time::sleep(limit / 2).await;
+            7
+        };
+        assert_eq!(p.limit(limit, slow).await, Some(7));
+    }
+
+    #[test]
+    fn route_follows_profile_edits() {
+        let mut store = Store::default();
+        store.add(Connection::new("jump", "j", "u")).unwrap();
+        let mut c = Connection::new("web", "a", "u");
+        c.proxy_jump = Some("jump".into());
+        let before = route(&c, &store).unwrap();
+        c.notes = Some("x".into());
+        assert_eq!(route(&c, &store).unwrap(), before);
+        store.get_mut("jump").unwrap().host = "j2".into();
+        assert_ne!(route(&c, &store).unwrap(), before);
+    }
 
     #[test]
     fn jump_resolution() {

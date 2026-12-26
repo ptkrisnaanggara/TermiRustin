@@ -69,19 +69,39 @@ pub fn device_name() -> String {
 /// receiving device places in its own `~/.ssh`.
 pub fn build(store: &Store, snippets: &Snippets, include_keys: bool) -> Result<Bundle> {
     let mut keys: Vec<KeyFile> = Vec::new();
+    // Where each bundled key came from, and its name in the bundle.
+    let mut names: Vec<(PathBuf, String)> = Vec::new();
     let mut connections = Vec::new();
     for conn in &store.connections {
         let mut conn = conn.clone();
         if let Some(path) = conn.identity_file.take() {
-            let file_name = path
+            let mut file_name = path
                 .file_name()
                 .context("identity file has no file name")?
                 .to_string_lossy()
                 .into_owned();
-            if include_keys && !keys.iter().any(|k| k.file_name == file_name) {
+            if let Some((_, name)) = names.iter().find(|(p, _)| *p == path) {
+                file_name = name.clone();
+            } else if include_keys {
                 let private = std::fs::read_to_string(&path)
                     .with_context(|| format!("reading key {}", path.display()))?;
                 let public = std::fs::read_to_string(crate::keys::public_path(&path)).ok();
+                // Another key with the same file name, from another folder.
+                let base = file_name.clone();
+                let mut n = 2;
+                while keys
+                    .iter()
+                    .any(|k| k.file_name == file_name && k.private != private)
+                {
+                    file_name = format!("{base}-{n}");
+                    n += 1;
+                }
+                names.push((path.clone(), file_name.clone()));
+                if keys.iter().any(|k| k.file_name == file_name) {
+                    conn.identity_file = Some(PathBuf::from(file_name));
+                    connections.push(conn);
+                    continue;
+                }
                 keys.push(KeyFile {
                     file_name: file_name.clone(),
                     private,
@@ -146,7 +166,8 @@ pub struct Report {
 
 /// Merge a bundle into this device. Connections and snippets with the same
 /// name are replaced; local ones not in the bundle are kept. Existing key
-/// files are never overwritten.
+/// files are never overwritten. Agent access is decided per device: an import
+/// never turns it on.
 pub fn merge(
     bundle: Bundle,
     store: &mut Store,
@@ -186,6 +207,8 @@ pub fn merge(
     }
 
     for mut conn in bundle.connections {
+        let local = store.get(&conn.name);
+        conn.agent_allowed = local.is_some_and(|c| c.agent_allowed);
         if let Some(name) = conn.identity_file.take() {
             let name = name.to_string_lossy().into_owned();
             conn.identity_file = Some(
@@ -193,6 +216,13 @@ pub fn merge(
                     .iter()
                     .find(|(n, _)| *n == name)
                     .map(|(_, p)| p.clone())
+                    // No key in the bundle: keep pointing at this device's
+                    // own copy, wherever it is.
+                    .or_else(|| {
+                        local
+                            .and_then(|c| c.identity_file.clone())
+                            .filter(|p| p.file_name().is_some_and(|f| f == name.as_str()))
+                    })
                     .unwrap_or_else(|| ssh_dir.join(&name)),
             );
         }
@@ -297,6 +327,43 @@ mod tests {
             (0, 0, 2)
         );
         assert!(!b_ssh.join("id_db-synced2").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_key_name_in_two_folders_and_agent_access() {
+        let root = std::env::temp_dir().join(format!("trs-sync2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut store = Store::default();
+        for (dir, key) in [("a", "KEY-A"), ("b", "KEY-B"), ("c", "KEY-A")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("id"), key).unwrap();
+            let mut c = Connection::new(dir, "h", "u");
+            c.identity_file = Some(root.join(dir).join("id"));
+            c.agent_allowed = true;
+            store.upsert(c);
+        }
+        let bundle = build(&store, &Snippets::default(), true).unwrap();
+        assert_eq!(bundle.keys.len(), 2);
+        let mut other = Store::default();
+        other.upsert(Connection::new("a", "h", "u"));
+        let ssh = root.join("ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        merge(bundle, &mut other, &mut Snippets::default(), &ssh).unwrap();
+        for (name, key) in [("a", "KEY-A"), ("b", "KEY-B"), ("c", "KEY-A")] {
+            let c = other.get(name).unwrap();
+            assert!(!c.agent_allowed, "import must not grant agent access");
+            let path = c.identity_file.as_ref().unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), key);
+        }
+
+        // Without keys, a local key outside ~/.ssh stays in use, and so does
+        // the access granted on this device.
+        let bundle = build(&store, &Snippets::default(), false).unwrap();
+        merge(bundle, &mut store, &mut Snippets::default(), &ssh).unwrap();
+        let b = store.get("b").unwrap();
+        assert_eq!(b.identity_file, Some(root.join("b/id")));
+        assert!(b.agent_allowed);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -90,6 +90,8 @@ impl Connection {
     pub fn destination(&self) -> String {
         if self.port == 22 {
             format!("{}@{}", self.user, self.host)
+        } else if self.host.contains(':') {
+            format!("{}@[{}]:{}", self.user, self.host, self.port)
         } else {
             format!("{}@{}:{}", self.user, self.host, self.port)
         }
@@ -152,6 +154,16 @@ impl Store {
         };
         store.path = Some(path.to_path_buf());
         Ok(store)
+    }
+
+    /// Read the file again, picking up changes made by another TermiRustin
+    /// (the desktop app, the CLI). Do this before changing a store that has
+    /// been in memory for a while.
+    pub fn reload(&mut self) -> Result<()> {
+        if let Some(path) = self.path.clone() {
+            *self = Self::load(&path)?;
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -268,6 +280,12 @@ mod tests {
         let c = Connection::parse_destination("fe80::1", "me").unwrap();
         assert_eq!((c.host.as_str(), c.port), ("fe80::1", 22));
         assert!(Connection::parse_destination("a@h:notaport", "me").is_err());
+        for (host, port) in [("2001:db8::1", 2222), ("2001:db8::1", 22), ("h", 2222)] {
+            let mut c = Connection::new("x", host, "u");
+            c.port = port;
+            let back = Connection::parse_destination(&c.destination(), "me").unwrap();
+            assert_eq!((back.host.as_str(), back.port), (host, port));
+        }
     }
 
     #[test]

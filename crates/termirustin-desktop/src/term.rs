@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use termirustin_core::agent_link::{self, Pending, Request};
 use termirustin_core::recording::{self, Recorder};
-use termirustin_core::snippets::{History, LineCapture};
+use termirustin_core::snippets::{self, History, LineCapture};
 use termirustin_core::ssh::{ConnectOptions, Prompter};
 use termirustin_core::zmodem::{self, Direction};
 use termirustin_core::{Connection, SshSession, Store, crypto, paths};
@@ -58,6 +58,8 @@ pub enum TermEvent {
 
 pub struct Term {
     pub conn: String,
+    /// Where it was opened: the profile may name another server by now.
+    destination: String,
     pub agent: Option<String>,
     tx: mpsc::UnboundedSender<TermCmd>,
     history: Option<History>,
@@ -66,11 +68,25 @@ pub struct Term {
     alive: bool,
 }
 
+impl Term {
+    /// Record entered commands once the server has echoed them.
+    fn output(&mut self, data: &[u8]) {
+        if let Some(h) = &self.history {
+            for line in self.capture.output(data) {
+                let _ = h.push(&line);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub sessions: tokio::sync::Mutex<HashMap<String, Arc<SshSession>>>,
-    /// Held while connecting, so two views of one server never ask twice.
-    connect_lock: tokio::sync::Mutex<()>,
+    /// Held per server while connecting, so two views of it never ask twice
+    /// and a server that does not answer holds up nobody else.
+    connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held while a question is on screen: one at a time.
+    prompt_lock: Mutex<()>,
     pub terms: Mutex<HashMap<u64, Term>>,
     next_id: AtomicU64,
     prompts: Mutex<HashMap<u64, std::sync::mpsc::Sender<Option<String>>>>,
@@ -101,15 +117,18 @@ struct GuiPrompter {
 impl GuiPrompter {
     fn ask(&self, kind: &'static str, message: String) -> Option<String> {
         let state = self.app.state::<AppState>();
-        let id = state.id();
-        let (tx, rx) = std::sync::mpsc::channel();
-        state.prompts.lock().unwrap().insert(id, tx);
-        let _ = self.app.emit("prompt", PromptRequest { id, kind, message });
         // The SSH handshake calls this synchronously from async code; let
         // the runtime move other tasks off this thread while we wait.
-        let answer = tokio::task::block_in_place(|| rx.recv_timeout(Duration::from_secs(300)));
-        state.prompts.lock().unwrap().remove(&id);
-        answer.ok().flatten()
+        tokio::task::block_in_place(|| {
+            let _one_at_a_time = state.prompt_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let id = state.id();
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.prompts.lock().unwrap().insert(id, tx);
+            let _ = self.app.emit("prompt", PromptRequest { id, kind, message });
+            let answer = rx.recv_timeout(Duration::from_secs(300));
+            state.prompts.lock().unwrap().remove(&id);
+            answer.ok().flatten()
+        })
     }
 }
 
@@ -163,19 +182,38 @@ pub fn find(name: &str) -> R<Connection> {
         .ok_or_else(|| format!("no saved connection named '{name}'"))
 }
 
+/// The open connection to a saved server, unless it dropped or the profile
+/// now names another server.
+async fn open_session(state: &AppState, name: &str) -> R<Option<Arc<SshSession>>> {
+    let store = load_store()?;
+    let conn = store
+        .get(name)
+        .ok_or_else(|| format!("no saved connection named '{name}'"))?;
+    Ok(state
+        .sessions
+        .lock()
+        .await
+        .get(name)
+        .filter(|s| s.serves(conn, &store))
+        .cloned())
+}
+
 /// The shared connection to a saved server, connecting when needed.
 pub async fn session(app: &AppHandle, name: &str) -> R<Arc<SshSession>> {
     let state = app.state::<AppState>();
-    if let Some(s) = state.sessions.lock().await.get(name)
-        && !s.is_closed()
-    {
-        return Ok(s.clone());
+    if let Some(s) = open_session(&state, name).await? {
+        return Ok(s);
     }
-    let _guard = state.connect_lock.lock().await;
-    if let Some(s) = state.sessions.lock().await.get(name)
-        && !s.is_closed()
-    {
-        return Ok(s.clone());
+    let lock = state
+        .connect_locks
+        .lock()
+        .unwrap()
+        .entry(name.to_string())
+        .or_default()
+        .clone();
+    let _guard = lock.lock().await;
+    if let Some(s) = open_session(&state, name).await? {
+        return Ok(s);
     }
     let store = load_store()?;
     let conn = store
@@ -227,6 +265,7 @@ pub async fn open_terminal(
         id,
         Term {
             conn: name.clone(),
+            destination: s.label.clone(),
             agent: agent.clone(),
             tx: tx.clone(),
             history: History::for_connection(&name).ok(),
@@ -404,6 +443,7 @@ async fn pump(
                         None => (data, None),
                     };
                     if !shown.is_empty() {
+                        let _ = with_term(&app.state::<AppState>(), id, |t| t.output(shown));
                         if let Some(rec) = recorder.as_mut() && rec.output(shown).is_err() {
                             recorder = None;
                         }
@@ -473,11 +513,15 @@ pub fn term_write(state: State<'_, AppState>, id: u64, data: String) -> R<()> {
     })
 }
 
-/// Type text at the prompt without pressing Enter (and without recording
-/// it as history).
+/// Type text at the prompt without running it (and without recording it as
+/// history). `bracketed`: the shell has bracketed paste on.
 #[tauri::command]
-pub fn term_insert(state: State<'_, AppState>, id: u64, text: String) -> R<()> {
+pub fn term_insert(state: State<'_, AppState>, id: u64, text: String, bracketed: bool) -> R<()> {
+    let text = snippets::insertable(&text, bracketed).ok_or(
+        "Not inserted: it has several lines, and this shell would run them right away (no bracketed paste).",
+    )?;
     with_term(&state, id, |t| {
+        t.capture.inserted();
         let _ = t.tx.send(TermCmd::Data(text.into_bytes()));
     })
 }
@@ -599,8 +643,8 @@ pub fn start_agent_link(app: AppHandle) {
 }
 
 fn on_agent_request(app: &AppHandle, req: Request) {
-    match find(&req.connection) {
-        Ok(c) if c.agent_allowed => {}
+    let destination = match find(&req.connection) {
+        Ok(c) if c.agent_allowed => c.destination(),
         Ok(_) => {
             let msg = format!("agent access to '{}' is not allowed", req.connection);
             req.fail(msg);
@@ -610,14 +654,19 @@ fn on_agent_request(app: &AppHandle, req: Request) {
             req.fail(e);
             return;
         }
-    }
+    };
     let state = app.state::<AppState>();
     let existing = state
         .terms
         .lock()
         .unwrap()
         .values()
-        .find(|t| t.alive && t.conn == req.connection && t.agent.as_deref() == Some(&req.agent))
+        .find(|t| {
+            t.alive
+                && t.conn == req.connection
+                && t.destination == destination
+                && t.agent.as_deref() == Some(&req.agent)
+        })
         .map(|t| t.tx.clone());
     let _ = app.emit(
         "agent-command",

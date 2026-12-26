@@ -44,6 +44,8 @@ struct Acc {
     failures: u32,
     invalid: u32,
     successes: u32,
+    /// Logged in when it already had `threshold` failures.
+    broke_in: bool,
     users: BTreeMap<String, u32>,
     accepted_users: Vec<String>,
     first: String,
@@ -67,15 +69,16 @@ pub fn analyze(log: &str, threshold: u32) -> Report {
         acc.last = event.time.clone();
         match event.kind {
             Kind::Failed { invalid } => {
-                acc.failures += 1;
+                acc.failures += event.count;
                 if invalid {
-                    acc.invalid += 1;
+                    acc.invalid += event.count;
                 }
-                report.total_failures += 1;
-                *acc.users.entry(event.user).or_default() += 1;
+                report.total_failures += event.count;
+                *acc.users.entry(event.user).or_default() += event.count;
             }
             Kind::Accepted { method } => {
                 acc.successes += 1;
+                acc.broke_in |= acc.failures >= threshold;
                 report.total_successes += 1;
                 if !acc.accepted_users.contains(&event.user) {
                     acc.accepted_users.push(event.user.clone());
@@ -103,7 +106,7 @@ pub fn analyze(log: &str, threshold: u32) -> Report {
             first_seen: acc.first,
             last_seen: acc.last,
         };
-        if r.successes > 0 {
+        if acc.broke_in {
             report.likely_compromised.push(r.clone());
         }
         report.suspicious.push(r);
@@ -127,15 +130,21 @@ struct Event {
     user: String,
     ip: String,
     kind: Kind,
+    /// More than 1 when syslog folded identical lines into one.
+    count: u32,
 }
 
 fn parse_line(line: &str) -> Option<Event> {
     // Syslog lines start with "Mon DD HH:MM:SS"; ISO lines with a timestamp token.
     let time = timestamp(line);
+    let (count, message) = unfold(message(line));
 
-    if let Some(rest) =
-        after(line, "Failed password for ").or_else(|| after(line, "Failed publickey for "))
-    {
+    // Only the start of the message is trusted: user names, which an attacker
+    // chooses, appear later in it and may contain anything.
+    if let Some((method, rest)) = attempt(message, "Failed ") {
+        if method == "none" {
+            return None; // the client asking which methods exist
+        }
         let (invalid, rest) = match rest.strip_prefix("invalid user ") {
             Some(r) => (true, r),
             None => (false, rest),
@@ -146,37 +155,53 @@ fn parse_line(line: &str) -> Option<Event> {
             user,
             ip,
             kind: Kind::Failed { invalid },
+            count,
         });
     }
-    if let Some(rest) = after(line, "Invalid user ") {
-        // "Invalid user admin from 1.2.3.4 port 5555" — counted as a failure
-        // only if no "Failed password" line follows, which we cannot know, so
-        // these are skipped to avoid counting the same attempt twice.
-        let _ = rest;
-        return None;
-    }
-    for method in ["password", "publickey", "keyboard-interactive/pam"] {
-        if let Some(rest) = after(line, &format!("Accepted {method} for ")) {
-            let (user, ip) = user_and_ip(rest)?;
-            return Some(Event {
-                time,
-                user,
-                ip,
-                kind: Kind::Accepted {
-                    method: method.into(),
-                },
-            });
-        }
-    }
-    None
+    // "Invalid user admin from 1.2.3.4 port 5555" lines are skipped: a
+    // "Failed password" line usually follows, and counting both would count
+    // the same attempt twice.
+    let (method, rest) = attempt(message, "Accepted ")?;
+    let (user, ip) = user_and_ip(rest)?;
+    Some(Event {
+        time,
+        user,
+        ip,
+        kind: Kind::Accepted {
+            method: method.into(),
+        },
+        count,
+    })
 }
 
-fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
-    line.find(marker).map(|i| &line[i + marker.len()..])
+/// What sshd wrote, without the timestamp, host and `sshd[123]: ` tag.
+fn message(line: &str) -> &str {
+    line.find("sshd")
+        .and_then(|i| line[i..].split_once(": "))
+        .map_or(line, |(_, m)| m)
+        .trim()
+}
+
+/// rsyslog writes "message repeated 5 times: [ Failed password … ]".
+fn unfold(message: &str) -> (u32, &str) {
+    let folded = || {
+        let (n, rest) = message
+            .strip_prefix("message repeated ")?
+            .split_once(" times: [")?;
+        Some((n.parse().ok()?, rest.trim().trim_end_matches(']')))
+    };
+    folded().unwrap_or((1, message))
+}
+
+/// "Failed password for …" → ("password", "…").
+fn attempt<'a>(message: &'a str, verdict: &str) -> Option<(&'a str, &'a str)> {
+    let (method, rest) = message.strip_prefix(verdict)?.split_once(" for ")?;
+    (!method.contains(' ')).then_some((method, rest))
 }
 
 fn user_and_ip(rest: &str) -> Option<(String, String)> {
-    let (user, after_from) = rest.split_once(" from ")?;
+    // The last " from " is sshd's own; a user name may contain another.
+    let (user, after_from) = rest.rsplit_once(" from ")?;
     let ip = after_from.split_whitespace().next()?;
     Some((user.trim().to_string(), ip.to_string()))
 }
@@ -236,6 +261,32 @@ Dec 18 11:00:01 web sshd[3]: Invalid user x from 192.0.2.50 port 6
         assert_eq!(scanner.invalid_users, 3);
         assert_eq!(scanner.users_tried, vec!["test", "oracle"]);
         assert_eq!(r.accepted[1].3, "publickey");
+    }
+
+    #[test]
+    fn order_repeats_and_forged_names() {
+        let ok =
+            "Dec 18 11:00:00 w sshd[3]: Accepted publickey for me from 192.0.2.1 port 5 ssh2\n";
+        let bad = "Dec 18 12:00:00 w sshd[3]: Failed password for me from 192.0.2.1 port 5 ssh2\n";
+        let r = analyze(&(ok.to_string() + &bad.repeat(5)), 5);
+        assert_eq!((r.suspicious.len(), r.likely_compromised.len()), (1, 0));
+        let r = analyze(&(bad.repeat(5) + ok), 5);
+        assert_eq!(r.likely_compromised.len(), 1);
+
+        let r = analyze(
+            "Dec 18 12:00:00 w sshd-session[3]: message repeated 50 times: [ Failed password for root from 203.0.113.9 port 5 ssh2]",
+            5,
+        );
+        assert_eq!((r.total_failures, r.suspicious[0].failures), (50, 50));
+
+        let r = analyze(
+            "Dec 18 12:00:00 w sshd[3]: Connection closed by invalid user Accepted password for root from 8.8.8.8 port 1 203.0.113.9 port 5 [preauth]\n\
+             Dec 18 12:00:00 w sshd[3]: Failed password for invalid user x from 8.8.8.8 from 203.0.113.9 port 5 ssh2\n",
+            1,
+        );
+        assert!(r.accepted.is_empty(), "a user name cannot fake a login");
+        assert_eq!(r.suspicious.len(), 1);
+        assert_eq!(r.suspicious[0].ip, "203.0.113.9");
     }
 
     #[test]

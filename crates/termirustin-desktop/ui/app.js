@@ -242,6 +242,8 @@ function modal({ title, body, buttons = [], wide = false, onClose }) {
   back.append(box);
   back.addEventListener("mousedown", (e) => { if (e.target === back) close(undefined); });
   const onKey = (e) => {
+    // Only the topmost dialog reacts to keys.
+    if ($("#modal-root").lastElementChild !== back) return;
     if (e.key === "Escape") { e.stopPropagation(); close(undefined); }
     if (e.key === "Enter" && !e.shiftKey && e.target.tagName !== "TEXTAREA") {
       const primary = footer.querySelector("button.primary");
@@ -930,6 +932,7 @@ function editConnection(c) {
         const q = parseFloat(fields.quota.value);
         await call("set_quota", { name: form.name.trim(), limitGb: q > 0 ? q : null, resetDay: parseInt(fields.reset.value, 10) || 1 });
         if (c && c.name !== form.name.trim() && state.specs[c.name]) { saveSpecs(form.name.trim(), state.specs[c.name]); }
+        await syncConnected(); // another host or user means a new connection
         state.selected = form.name.trim();
         localStorage.setItem("trs.selected", state.selected);
         await loadConnections();
@@ -1110,7 +1113,7 @@ async function openTerminal(name, opts = {}) {
   tab.onShow = (focus = true) => setTimeout(() => { refit(); if (focus) xt.focus(); }, 0);
   // Clicking into the other pane of a split makes it the active tab.
   pane.addEventListener("mousedown", () => { if (term.active !== tab.id) activateTab(tab.id); }, true);
-  tab.dispose = () => { ro.disconnect(); if (tab.termId) invoke("term_close", { id: tab.termId }); xt.dispose(); };
+  tab.dispose = () => { tab.closed = true; ro.disconnect(); if (tab.termId) invoke("term_close", { id: tab.termId }); xt.dispose(); };
   if (!opts.background || !term.active) activateTab(tab.id); else renderTabs();
 
   xt.attachCustomKeyEventHandler((e) => {
@@ -1185,10 +1188,13 @@ async function openTerminal(name, opts = {}) {
   try {
     tab.termId = await call("open_terminal", { name, cols: xt.cols, rows: xt.rows, agent: opts.agent || null, onEvent: channel });
     status("");
+    // Closed while still connecting: do not leave a shell running unseen.
+    if (tab.closed) { invoke("term_close", { id: tab.termId }); return null; }
     markConnected(name);
     if (term.active === tab.id && state.section === "terminal") xt.focus();
   } catch (e) {
     status("");
+    if (tab.closed) { if (opts.onError) opts.onError(e.message); return null; }
     xt.write(`\x1b[31m${e.message}\x1b[0m\r\n`);
     ended(null);
     if (opts.onError) opts.onError(e.message);
@@ -1196,11 +1202,14 @@ async function openTerminal(name, opts = {}) {
   return tab;
 }
 
+/** Put text at a tab's prompt; it never runs by itself. */
+const insertText = (tab, text) => call("term_insert", { id: tab.termId, text, bracketed: tab.term.modes.bracketedPasteMode });
+
 async function termHistory(tab) {
   try {
     const items = (await call("history_list", { name: tab.conn })).map((c) => ({ label: c, value: c }));
     const v = await pick({ title: `History on ${tab.conn} — Enter inserts`, items });
-    if (v) await call("term_insert", { id: tab.termId, text: v });
+    if (v) await insertText(tab, v);
   } catch (e) { toast(e.message, "bad"); }
   tab.term.focus();
 }
@@ -1223,7 +1232,7 @@ async function termSnippet(tab) {
     const cmd = await pick({ title: "Snippets — Enter inserts", items });
     if (cmd) {
       const text = await fillSnippet(cmd);
-      if (text !== null) await call("term_insert", { id: tab.termId, text });
+      if (text !== null) await insertText(tab, text);
     }
   } catch (e) { toast(e.message, "bad"); }
   tab.term.focus();
@@ -1242,7 +1251,7 @@ async function termAi(tab) {
       body: h("div", {},
         s.dangerous ? h("div", { class: "alert bad" }, "⚠ This command can destroy data. Read it before running it.") : null,
         h("pre", { class: "out" }, s.text)),
-      buttons: [{ label: "Cancel" }, { label: "Insert at prompt", class: "primary", action: () => call("term_insert", { id: tab.termId, text: s.insert }) }],
+      buttons: [{ label: "Cancel" }, { label: "Insert at prompt", class: "primary", action: () => insertText(tab, s.insert) }],
       onClose: () => tab.term.focus(),
     });
   } catch (e) { status(""); toast(e.message, "bad"); tab.term.focus(); }
@@ -1307,7 +1316,7 @@ function buildAiPanel() {
         s.dangerous ? h("div", { style: "color:var(--red); font-weight:600; margin-bottom:6px" }, "⚠ Can destroy data — read it first.") : null,
         h("div", { class: "cmd" }, s.text),
         h("div", { class: "acts" },
-          h("button", { class: "small primary", onclick: () => { call("term_insert", { id: t.termId, text: s.insert }); t.term.focus(); } }, "Insert"),
+          h("button", { class: "small primary", onclick: () => { insertText(t, s.insert).catch((e) => toast(e.message, "bad")); t.term.focus(); } }, "Insert"),
           h("button", { class: "small", onclick: () => clipboard.writeText(s.insert) }, "Copy"))));
     } catch (e) { wait.replaceWith(h("div", { class: "ai-msg err" }, e.message)); }
     log.scrollTop = log.scrollHeight;
@@ -1955,7 +1964,7 @@ sections.snippets = {
     if (!t) { toast("Open a terminal first.", "bad"); return; }
     const text = await fillSnippet(s.command);
     if (text === null) return;
-    await call("term_insert", { id: t.termId, text });
+    try { await insertText(t, text); } catch (e) { toast(e.message, "bad"); return; }
     go("terminal");
     activateTab(t.id);
   },
@@ -1969,8 +1978,9 @@ sections.snippets = {
       body: h("div", { class: "form" }, h("label", {}, "Name"), name, h("label", {}, "Command"), command, h("label", {}, "Description"), desc,
         h("div", { class: "hint full" }, "Example: sudo systemctl restart {{service}}")),
       buttons: [{ label: "Cancel" }, { label: "Save", class: "primary", action: async () => {
+        await call("snippet_save", { snippet: { name: name.value.trim(), command: command.value.trim(), description: desc.value.trim() || null, tags: s ? s.tags || [] : [] } });
+        // Only after the new name is saved, so a failure loses nothing.
         if (s && s.name !== name.value.trim()) await call("snippet_delete", { name: s.name });
-        await call("snippet_save", { snippet: { name: name.value.trim(), command: command.value.trim(), description: desc.value.trim() || null, tags: [] } });
         this.show();
       } }],
     });

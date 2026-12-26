@@ -159,7 +159,12 @@ pub fn set_quota(name: String, limit_gb: Option<f64>, reset_day: Option<u8>) -> 
         Some(gb) if gb > 0.0 => Some(traffic::QuotaConfig {
             limit_gb: gb,
             reset_day: reset_day.unwrap_or(1).clamp(1, 31),
-            counted: Default::default(),
+            // Not shown in the form: keep what `quota set` chose.
+            counted: c
+                .traffic_quota
+                .as_ref()
+                .map(|q| q.counted)
+                .unwrap_or_default(),
         }),
         _ => None,
     };
@@ -276,10 +281,11 @@ pub async fn server_specs(app: AppHandle, name: String) -> R<monitor::Specs> {
 /// Names of the servers with an open connection.
 #[tauri::command]
 pub async fn connected(state: State<'_, AppState>) -> R<Vec<String>> {
+    let store = load_store()?;
     let map = state.sessions.lock().await;
     Ok(map
         .iter()
-        .filter(|(_, s)| !s.is_closed())
+        .filter(|(n, s)| store.get(n).is_some_and(|c| s.serves(c, &store)))
         .map(|(n, _)| n.clone())
         .collect())
 }
@@ -812,7 +818,7 @@ pub struct VaultView {
     recordings: Vec<RecordingView>,
 }
 
-#[tauri::command]
+#[tauri::command(async)] // off the UI thread
 pub fn recordings() -> R<VaultView> {
     let dir = paths::recordings_dir().map_err(err)?;
     let vault = crypto::Vault::load(&crypto::Vault::default_path().map_err(err)?).map_err(err)?;
@@ -842,7 +848,7 @@ pub fn recordings() -> R<VaultView> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)] // off the UI thread
 pub fn vault_init(passphrase: String) -> R<()> {
     if passphrase.chars().count() < 8 {
         return Err("use a passphrase of at least 8 characters".into());
@@ -873,7 +879,7 @@ pub struct CastView {
     events: Vec<(f64, String)>,
 }
 
-#[tauri::command]
+#[tauri::command(async)] // off the UI thread
 pub fn recording_load(path: String, passphrase: Option<String>) -> R<CastView> {
     let secret = unlock(passphrase.as_deref())?;
     let cast = recording::load(Path::new(&path), secret.as_ref()).map_err(err)?;
@@ -897,7 +903,7 @@ pub struct HitView {
     line: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)] // off the UI thread
 pub fn recordings_search(query: String, passphrase: Option<String>) -> R<(Vec<HitView>, usize)> {
     let secret = unlock(passphrase.as_deref())?;
     let r = recording::search(
@@ -921,7 +927,7 @@ pub fn recordings_search(query: String, passphrase: Option<String>) -> R<(Vec<Hi
 
 // ---------- sync ----------
 
-#[tauri::command]
+#[tauri::command(async)] // off the UI thread
 pub fn sync_export(folder: String, passphrase: String, include_keys: bool) -> R<String> {
     let path = sync::resolve_path(Path::new(&folder));
     if path.exists() {
@@ -948,7 +954,7 @@ pub fn sync_export(folder: String, passphrase: String, include_keys: bool) -> R<
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)] // off the UI thread
 pub fn sync_import(folder: String, passphrase: String) -> R<String> {
     let path = sync::resolve_path(Path::new(&folder));
     let data = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;

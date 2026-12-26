@@ -37,6 +37,16 @@ impl App {
             .collect()
     }
 
+    /// Change the saved connections as they are on disk now: the desktop app
+    /// or another terminal may have changed them since they were read.
+    fn edit_store(&mut self, f: impl FnOnce(&mut Store) -> Option<()>) -> Result<()> {
+        self.store.reload()?;
+        match f(&mut self.store) {
+            Some(()) => self.store.save(),
+            None => Ok(()),
+        }
+    }
+
     fn selected(&self) -> Option<Connection> {
         let v = self.visible();
         self.state.selected().and_then(|i| v.get(i).cloned())
@@ -98,7 +108,9 @@ pub async fn run(store: Store) -> Result<()> {
         if key.kind != KeyEventKind::Press {
             continue;
         }
-        match handle_key(&mut app, key.code, key.modifiers) {
+        let action = handle_key(&mut app, key.code, key.modifiers);
+        let ran = !matches!(action, Action::None);
+        match action {
             Action::None => {}
             Action::Quit => break Ok(()),
             Action::Connect(conn) => {
@@ -148,6 +160,10 @@ pub async fn run(store: Store) -> Result<()> {
                     Err(e) => format!("{}: {e:#}", conn.name),
                 };
             }
+        }
+        if ran {
+            // Show changes made elsewhere while a shell or monitor was open.
+            let _ = app.store.reload();
         }
     };
     ratatui::restore();
@@ -240,8 +256,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Action {
         Mode::ConfirmDelete(name) => {
             let name = name.clone();
             if code == KeyCode::Char('y') {
-                app.store.remove(&name);
-                app.status = match app.store.save() {
+                app.status = match app.edit_store(|s| s.remove(&name).map(|_| ())) {
                     Ok(()) => format!("Deleted {name}."),
                     Err(e) => format!("Could not save: {e:#}"),
                 };
@@ -305,13 +320,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Action {
 
 fn toggle(app: &mut App, f: impl FnOnce(&mut Connection) -> String) {
     let Some(sel) = app.selected() else { return };
-    if let Some(c) = app.store.get_mut(&sel.name) {
-        let msg = f(c);
-        app.status = match app.store.save() {
-            Ok(()) => msg,
-            Err(e) => format!("Could not save: {e:#}"),
-        };
-    }
+    let mut msg = format!("{} no longer exists.", sel.name);
+    app.status = match app.edit_store(|s| s.get_mut(&sel.name).map(|c| msg = f(c))) {
+        Ok(()) => msg,
+        Err(e) => format!("Could not save: {e:#}"),
+    };
 }
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {

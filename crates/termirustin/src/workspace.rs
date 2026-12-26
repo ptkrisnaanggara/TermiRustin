@@ -139,9 +139,16 @@ impl Tab {
         let _ = self.tx.send(TabCmd::Data(data));
     }
 
-    /// Type text at the prompt without pressing Enter.
-    fn insert(&self, text: &str) {
-        self.send(text.as_bytes().to_vec());
+    /// Type text at the prompt without running it. False when that is not
+    /// possible: several lines, and a shell without bracketed paste.
+    fn insert(&mut self, text: &str) -> bool {
+        let bracketed = self.parser.screen().bracketed_paste();
+        let Some(text) = snippets::insertable(text, bracketed) else {
+            return false;
+        };
+        self.capture.inserted();
+        self.send(text.into_bytes());
+        true
     }
 
     fn feed_input(&mut self, data: &[u8]) {
@@ -342,8 +349,11 @@ impl Workspace {
         terminal: &mut DefaultTerminal,
         conn: &Connection,
     ) -> Result<Arc<SshSession>> {
+        // The profile may have been edited elsewhere in the meantime.
+        let _ = self.store.reload();
+        let conn = &self.store.get(&conn.name).unwrap_or(conn).clone();
         if let Some(s) = self.sessions.get(&conn.name)
-            && !s.is_closed()
+            && s.serves(conn, &self.store)
         {
             return Ok(s.clone());
         }
@@ -451,6 +461,11 @@ impl Workspace {
                     None => (data, None),
                 };
                 tab.parser.process(&data);
+                if let Some(h) = &tab.history {
+                    for line in tab.capture.output(&data) {
+                        let _ = h.push(&line);
+                    }
+                }
                 if let Some(rec) = tab.recorder.as_mut()
                     && let Err(e) = rec.output(&data)
                 {
@@ -554,25 +569,29 @@ impl Workspace {
         req: crate::agent_link::Request,
         terminal: &mut DefaultTerminal,
     ) {
+        // `agent allow` and `agent revoke` apply while the workspace is open.
+        let _ = self.store.reload();
+        let Some(conn) = self.store.get(&req.connection).cloned() else {
+            let msg = format!("no saved connection named '{}'", req.connection);
+            req.fail(msg);
+            return;
+        };
+        if !conn.agent_allowed {
+            let msg = format!("agent access to '{}' is not allowed", req.connection);
+            req.fail(msg);
+            return;
+        }
         // Reuse the agent's tab for this connection, or open one.
         let existing = self.tabs.iter().position(|t| {
             t.conn.name == req.connection
+                // Not a tab still on the server the profile used to name.
+                && t.conn.destination() == conn.destination()
                 && t.agent.as_deref() == Some(req.agent.as_str())
                 && t.ended.is_none()
         });
         let index = match existing {
             Some(i) => i,
             None => {
-                let Some(conn) = self.store.get(&req.connection).cloned() else {
-                    let msg = format!("no saved connection named '{}'", req.connection);
-                    req.fail(msg);
-                    return;
-                };
-                if !conn.agent_allowed {
-                    let msg = format!("agent access to '{}' is not allowed", req.connection);
-                    req.fail(msg);
-                    return;
-                }
                 let current = self.active;
                 match self.open_tab(terminal, conn, Some(req.agent.clone())).await {
                     Some(id) => {
@@ -1079,8 +1098,8 @@ impl Workspace {
                 KeyCode::Enter => {
                     let text = insert.take();
                     self.overlay = None;
-                    if let (Some(text), Some(tab)) = (text, self.tabs.get(self.active)) {
-                        tab.insert(&text);
+                    if let Some(text) = text {
+                        self.insert(&text);
                     }
                 }
                 _ => {}
@@ -1146,6 +1165,17 @@ impl Workspace {
         Action::None
     }
 
+    /// Put text at the active tab's prompt.
+    fn insert(&mut self, text: &str) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && !tab.insert(text)
+        {
+            self.status = "Not inserted: it has several lines, and this shell would run them \
+                           right away (no bracketed paste)."
+                .into();
+        }
+    }
+
     fn picked(&mut self, kind: PickKind, value: String) -> Action {
         match kind {
             PickKind::NewTab => match self.store.get(&value) {
@@ -1153,16 +1183,12 @@ impl Workspace {
                 None => self.status = format!("no connection named {value}"),
             },
             PickKind::History => {
-                if let Some(tab) = self.tabs.get(self.active) {
-                    tab.insert(&value);
-                }
+                self.insert(&value);
             }
             PickKind::Snippet => {
                 let names = snippets::placeholders(&value);
                 if names.is_empty() {
-                    if let Some(tab) = self.tabs.get(self.active) {
-                        tab.insert(&value);
-                    }
+                    self.insert(&value);
                 } else {
                     self.overlay = Some(Overlay::Input {
                         title: format!("Value for {{{{{}}}}}", names[0]),
@@ -1217,9 +1243,7 @@ impl Workspace {
                 }
                 match snippets::render(&command, &values) {
                     Ok(cmd) => {
-                        if let Some(tab) = self.tabs.get(self.active) {
-                            tab.insert(&cmd);
-                        }
+                        self.insert(&cmd);
                     }
                     Err(e) => self.status = format!("{e:#}"),
                 }
