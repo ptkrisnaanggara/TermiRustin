@@ -1,37 +1,26 @@
 Rilis TermiRustin: aplikasi desktop (Tauri) dan CLI/TUI `termirustin` untuk Linux, macOS, dan Windows.
 
-## Yang baru di v0.3.0
+## Yang baru di v0.3.1
 
-Sebagian besar fitur baru diatur lewat CLI; koneksi yang diatur di sana dipakai juga oleh aplikasi desktop.
+Fitur baru v0.3.0 yang tadinya hanya bisa diatur lewat CLI sekarang ada di aplikasi desktop. Dari versi
+sebelum v0.3.0, baca juga [catatan v0.3.0](https://github.com/ptkrisnaanggara/TermiRustin/releases/tag/v0.3.0).
 
-**Baru**
+**Aplikasi desktop**
 
-- **Port forwarding**: `tunnel` dengan `-L`, `-R`, dan `-D` (SOCKS5). Aturan bisa disimpan per koneksi
-  dan tersambung lagi sendiri; di workspace dengan `Alt+u`.
-- **Banyak server sekaligus**: `run --group prod -- uptime`.
-- **Peringatan** saat CPU, memori, atau disk terlalu penuh: `alert set` dan `alert watch`.
-- **Simpan password** bila Anda memintanya (`password NAMA on`), di Keychain, Credential Manager, atau
-  Secret Service. Mati secara default.
-- **Cek versi baru**: `update`, hanya saat dijalankan.
+- **Tunnels** di halaman koneksi: tambah, nyalakan, matikan, dan hapus port forwarding (Local, Remote,
+  SOCKS5), lengkap dengan status dan pesan errornya.
+- **Tingkat akses agen AI** per koneksi: semua perintah, tanya dulu bila tampak merusak, atau tanpa perintah.
+- **Simpan password** di penyimpanan password sistem, mati secara default. Mematikannya menghapus password.
+- **Peringatan** CPU, memori, dan disk, selama monitor server itu tampil. Untuk memantau terus, jalankan
+  `termirustin alert watch`.
+- Monitor menampilkan semua disk, bukan hanya `/`.
 
-**Agen AI**
+**Perubahan perilaku**
 
-- Tingkat akses per koneksi: `agent access NAMA full|ask|read-only`. Dengan `ask`, perintah yang tampak
-  merusak menunggu persetujuan Anda di aplikasi desktop atau workspace. Ini mencegah kecelakaan, bukan sandbox.
-  Default-nya tetap `full`.
+- Disconnect, menghapus koneksi, atau mengganti alamatnya juga menghentikan tunnel koneksi itu yang
+  dinyalakan dari aplikasi desktop.
 
-**File**
-
-- Transfer yang terputus dilanjutkan dari tempat berhentinya.
-- `sftp` mendapat `mv`, `chmod`, `rm`, dan `mkdir`; file browser workspace bisa mengganti nama dan izin.
-
-**Workspace dan koneksi**
-
-- Dua tab berdampingan (`Alt+v`), cari teks di tab (`Alt+/`), dan tab terakhir dibuka lagi
-  (`ws --new` untuk mulai kosong).
-- Tab yang koneksinya putus mencoba menyambung lagi sendiri.
-- Impor `~/.ssh/config` mengikuti `Include`.
-- Output `exec` tampil begitu diterima.
+CLI tidak berubah sejak v0.3.0.
 
 ## Unduh
 
