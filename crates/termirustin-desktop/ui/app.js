@@ -577,6 +577,7 @@ const detail = {
   stop() {
     clearInterval(this.timer); this.timer = null;
     clearInterval(this.quotaTimer); this.quotaTimer = null;
+    clearTimeout(this.tunnelTimer); this.tunnelTimer = null;
   },
   start() {
     if (!this.timer) { this.tick(); this.timer = setInterval(() => this.tick(), 2000); }
@@ -617,11 +618,25 @@ const detail = {
     this.els.monitor = h("div", { class: "card" });
     this.els.specs = h("div", { class: "card" });
     this.els.tasks = h("div", { class: "card" });
+    this.els.tunnels = h("div", { class: "card" });
     const settings = h("div", { class: "card" },
       h("div", { class: "card-head" }, icon("gear"), h("h2", {}, "Settings")),
       h("div", { class: "grid2" },
         this.flagRow(c, "Favorite", "favorite", "Show at the top of the list"),
         this.flagRow(c, "AI agents may use this server", "agent_allowed", "Approved agents can run commands here through the Agent Bridge"),
+        c.agent_allowed ? this.accessRow(c) : null,
+        h("div", { class: "kv-row", title: "Kept in your system's password store from the next login on. Off deletes it." },
+          h("span", { class: "k" }, "Keep the login password"),
+          h("label", { class: "switch", style: "margin-left:auto" }, h("input", { type: "checkbox", checked: c.save_password, onchange: async (e) => {
+            const value = e.target.checked;
+            try {
+              await call("set_save_password", { name: c.name, value });
+              if (value) toast("The password you type at the next login is kept in your system's password store.");
+            } catch (x) { toast(x.message, "bad"); }
+            await loadConnections();
+          } }))),
+        h("div", { class: "kv-row" }, h("span", { class: "k" }, "Alerts"), h("span", { class: "v" }, alertsText(c.alerts)),
+          h("button", { class: "small", onclick: () => editAlerts(c) }, "Change")),
         this.flagRow(c, "Scheduled network checks", "netcheck", "Checked by `termirustin net watch`"),
         h("div", { class: "kv-row" }, h("span", { class: "k" }, "Traffic quota"), h("span", { class: "v" }, c.quota ? `${c.quota.limit_gb} GB / month, resets day ${c.quota.reset_day}` : "—")),
         h("div", { class: "kv-row" }, h("span", { class: "k" }, "Private key"), h("span", { class: "v mono", title: c.identity_file || "" }, c.identity_file ? baseName(c.identity_file) : "agent / default keys / password")),
@@ -632,10 +647,11 @@ const detail = {
         h("span", { class: "spacer" }),
         h("button", { class: "danger", onclick: () => deleteConnection(c) }, icon("trash"), "Delete")));
 
-    fill(v, h("div", { class: "page narrow" }, heroCard, this.els.monitor, this.els.specs, this.els.tasks, settings));
+    fill(v, h("div", { class: "page narrow" }, heroCard, this.els.monitor, this.els.specs, this.els.tunnels, this.els.tasks, settings));
     this.renderMonitor();
     this.renderSpecs();
     this.renderTasks();
+    this.loadTunnels();
     if (live) this.start(); else this.stop();
   },
 
@@ -643,6 +659,78 @@ const detail = {
     return h("div", { class: "kv-row", title: hint },
       h("span", { class: "k" }, label),
       h("label", { class: "switch", style: "margin-left:auto" }, h("input", { type: "checkbox", checked: c[key], onchange: (e) => setFlag(c, key, e.target.checked) })));
+  },
+
+  accessRow(c) {
+    const levels = [["full", "Every command"], ["ask", "Ask if destructive"], ["read-only", "No commands"]];
+    return h("div", { class: "kv-row", title: "Destructive commands are recognised by a list of well-known ones: this prevents accidents, it is not a sandbox." },
+      h("span", { class: "k" }, "Agents may run"),
+      h("select", { style: "margin-left:auto; min-width:0", "aria-label": "Agents may run", onchange: async (e) => {
+        try { await call("set_agent_access", { name: c.name, level: e.target.value }); } catch (x) { toast(x.message, "bad"); }
+        await loadConnections();
+      } }, levels.map(([value, label]) => h("option", { value, selected: c.agent_access === value }, label))));
+  },
+
+  async loadTunnels() {
+    clearTimeout(this.tunnelTimer);
+    const el = this.els.tunnels;
+    const name = this.name;
+    let list;
+    try { list = await call("tunnels_list", { name }); } catch (e) { fill(el, h("div", { class: "alert bad" }, e.message)); return; }
+    // Another server, or another section, was opened in the meantime.
+    if (el !== this.els.tunnels || state.section !== "connections") return;
+    // Redraw only what changed, so a button does not vanish under a click.
+    const shown = JSON.stringify(list);
+    if (el.dataset.shown !== shown) { el.dataset.shown = shown; this.renderTunnels(el, name, list); }
+    if (list.some((t) => t.status)) {
+      clearTimeout(this.tunnelTimer);
+      this.tunnelTimer = setTimeout(() => this.loadTunnels(), 2000);
+    }
+  },
+
+  renderTunnels(el, name, list) {
+    const run = async (cmd, rule) => {
+      const done = call(cmd, { name, rule });
+      if (cmd === "tunnel_start") this.loadTunnels(); // shows "Connecting"
+      try {
+        await done;
+        if (cmd === "tunnel_start" && !state.connected.has(name)) {
+          await syncConnected();
+          if (name === this.name && state.section === "connections") return this.render();
+        }
+      } catch (e) { toast(e.message, "bad"); }
+      if (name === this.name) this.loadTunnels();
+    };
+    const pill = (s) => {
+      if (!s) return h("span", { class: "pill" }, "Off");
+      if (s.state === "active") return h("span", { class: "pill ok" }, `On, port ${s.port}`);
+      if (s.state === "connecting") return h("span", { class: "pill info" }, "Connecting");
+      if (s.state === "waiting") return h("span", { class: "pill warn", title: s.error }, "Trying again soon");
+      return h("span", { class: "pill bad", title: s.error }, "Stopped");
+    };
+    const about = {
+      local: (t) => [`${t.listen} on this computer`, `to ${t.target} from the server`],
+      remote: (t) => [`${t.listen} on the server`, `to ${t.target} from this computer`],
+      dynamic: (t) => [`${t.listen} on this computer`, "SOCKS5 proxy through the server"],
+    };
+    fill(el,
+      h("div", { class: "card-head" }, icon("link"), h("h2", {}, "Tunnels"), h("span", { class: "spacer" }),
+        h("button", { class: "small", onclick: () => addTunnel(name) }, icon("plus"), "Add tunnel")),
+      list.length ? null : h("div", { class: "empty" }, "No port forwarding for this server yet."),
+      list.map((t) => {
+        const [from, to] = about[t.kind](t);
+        const on = t.status && t.status.state !== "failed";
+        return h("div", { class: "task tunnel" },
+          h("div", { style: "flex:1; min-width:0" }, h("div", { class: "t selectable" }, from),
+            h("div", { class: "d selectable" }, to, t.public ? h("span", { class: "badge warn", style: "margin-left:8px", title: "Not limited to the computer that listens" }, "Open to other computers") : null),
+            t.status && t.status.error ? h("div", { class: "d" }, t.status.error) : null),
+          pill(t.status),
+          h("button", { class: "small" + (on ? "" : " primary"), onclick: () => run(on ? "tunnel_stop" : "tunnel_start", t.rule) }, on ? "Stop" : "Start"),
+          h("button", { class: "ghost icon", title: "Delete this tunnel", "aria-label": "Delete this tunnel", onclick: async () => {
+            if (on && !(await dialog.ask(`Stop and delete the tunnel ${t.rule}?`, { title: "Delete tunnel", kind: "warning" }))) return;
+            run("tunnel_remove", t.rule);
+          } }, icon("trash")));
+      }));
   },
 
   renderMonitor() {
@@ -681,9 +769,10 @@ const detail = {
         h("div", {},
           h("div", { class: "chart-head" }, h("b", {}, "Network"), h("span", { class: "r" }, `↓ ${bytes(m.rx_bytes_per_sec)}/s  ↑ ${bytes(m.tx_bytes_per_sec)}/s`)),
           h("div", { class: "chart", html: mirrorChart(this.hist.rx, this.hist.tx, blue, purple) + `<span class="lbl" style="top:6px">↓ ${bytes(Math.max(1, ...this.hist.rx))}/s</span><span class="lbl" style="bottom:4px">↑ ${bytes(Math.max(1, ...this.hist.tx))}/s</span>` }))),
-      h("div", { class: "kv-row", style: "margin-top:12px" }, h("span", { class: "k" }, "Disk /"),
-        h("div", { class: "inline-bar", style: "flex:1; margin-left:20px" }, h("div", { class: barCls(m.disk_percent) }, h("i", { style: `width:${m.disk_percent}%` })),
-          h("span", { class: "mono" }, `${bytes(m.disk_used_kb * 1024)} / ${bytes(m.disk_total_kb * 1024)}`), h("b", { class: "mono" }, m.disk_percent.toFixed(0) + "%"))),
+      (m.disks && m.disks.length ? m.disks : [{ mount: "/", percent: m.disk_percent, used_kb: m.disk_used_kb, total_kb: m.disk_total_kb }]).map((d, i) =>
+        h("div", { class: "kv-row", style: i ? "" : "margin-top:12px" }, h("span", { class: "k" }, "Disk " + d.mount),
+          h("div", { class: "inline-bar", style: "flex:1; margin-left:20px" }, h("div", { class: barCls(d.percent) }, h("i", { style: `width:${d.percent}%` })),
+            h("span", { class: "mono" }, `${bytes(d.used_kb * 1024)} / ${bytes(d.total_kb * 1024)}`), h("b", { class: "mono" }, d.percent.toFixed(0) + "%")))),
       this.quota ? h("div", { class: "kv-row" }, h("span", { class: "k" }, "Traffic this period"),
         h("div", { class: "inline-bar", style: "flex:1; margin-left:20px" }, h("div", { class: barCls(this.quota.percent) }, h("i", { style: `width:${Math.min(100, this.quota.percent)}%` })),
           h("span", { class: "mono" }, `${(this.quota.used_bytes / 1e9).toFixed(1)} / ${(this.quota.limit_bytes / 1e9).toFixed(0)} GB`), h("b", { class: "mono" }, this.quota.percent.toFixed(0) + "%"))) : null,
@@ -749,7 +838,8 @@ const detail = {
     this.busy = true;
     const name = this.name;
     try {
-      const { metrics: m } = await call("monitor_sample", { name });
+      const { metrics: m, alerts } = await call("monitor_sample", { name });
+      for (const a of alerts || []) toast(`${name}: ${a.text}`, a.raised ? "bad" : "ok");
       if (name === this.name) {
         for (const [k, v] of [["cpu", m.cpu_percent], ["rx", m.rx_bytes_per_sec], ["tx", m.tx_bytes_per_sec]]) {
           this.hist[k].push(v); if (this.hist[k].length > 90) this.hist[k].shift();
@@ -826,6 +916,60 @@ function mirrorChart(down, up, c1, c2) {
 function barCls(p) { return p >= 90 ? "bar bad" : p >= 75 ? "bar warn" : "bar"; }
 const fmtN = (v, unit, d = 1) => (v === null || v === undefined ? "—" : `${v.toFixed(d)} ${unit}`);
 
+const ALERT_PARTS = [["cpu", "CPU"], ["memory", "Memory"], ["disk", "Disks"]];
+function alertsText(a) {
+  const on = ALERT_PARTS.filter(([k]) => a && a[k]);
+  return on.length ? on.map(([k, label]) => `${label} ${a[k]}%`).join(" · ") : "Off";
+}
+function editAlerts(c) {
+  const fields = {};
+  for (const [k] of ALERT_PARTS) fields[k] = h("input", { type: "number", min: 1, max: 100, step: 1, value: c.alerts ? c.alerts[k] || "" : 90, placeholder: "off", style: "width:90px" });
+  const save = async (limits) => { await call("set_alerts", { name: c.name, limits }); await loadConnections(); };
+  modal({
+    title: `Alerts for ${c.name}`,
+    body: h("div", { class: "form" },
+      ALERT_PARTS.map(([k, label]) => [h("label", {}, label), h("div", { class: "row nowrap" }, fields[k], h("span", { class: "hint" }, "% or more"))]),
+      h("div", { class: "hint full" }, "Leave a field empty to not watch it. This window warns while it shows the server's monitor; to be warned at any time, run: termirustin alert watch")),
+    buttons: [
+      { label: "Cancel" },
+      c.alerts ? { label: "Turn off", action: () => save(null) } : null,
+      { label: "Save", class: "primary", action: () => {
+        const limits = {};
+        for (const [k, label] of ALERT_PARTS) {
+          const text = fields[k].value.trim();
+          const n = Number(text);
+          if (!fields[k].validity.valid || (text && !(Number.isInteger(n) && n >= 1 && n <= 100))) throw new Error(`${label}: enter a whole number from 1 to 100, or leave it empty`);
+          if (text) limits[k] = n;
+        }
+        return save(limits);
+      } },
+    ].filter(Boolean),
+  });
+}
+function addTunnel(name) {
+  const KINDS = {
+    local: { label: "Local: reach something behind the server", hint: "[address:]port:host:hostport. Connections to the port on this computer go to host:hostport, as the server sees it.", example: "8080:localhost:80" },
+    remote: { label: "Remote: let the server reach something here", hint: "[address:]port:host:hostport. Connections to the port on the server go to host:hostport, as this computer sees it.", example: "9000:localhost:3000" },
+    dynamic: { label: "SOCKS5 proxy through the server", hint: "[address:]port. Programs that use this proxy connect from the server.", example: "1080" },
+  };
+  const hint = h("div", { class: "hint full" });
+  const spec = h("input", { class: "mono", spellcheck: "false" });
+  const kind = h("select", { onchange: () => show() }, Object.entries(KINDS).map(([value, k]) => h("option", { value }, k.label)));
+  const show = () => { fill(hint, KINDS[kind.value].hint); spec.placeholder = KINDS[kind.value].example; };
+  show();
+  modal({
+    title: `Add a tunnel on ${name}`,
+    body: h("div", { class: "form" }, h("label", {}, "Type"), kind, h("label", {}, "Rule"), spec, hint),
+    buttons: [
+      { label: "Cancel" },
+      { label: "Add", class: "primary", action: async () => {
+        await call("tunnel_add", { name, kind: kind.value, spec: spec.value.trim() });
+        if (detail.name === name) detail.loadTunnels();
+      } },
+    ],
+  });
+}
+
 async function connectOnly(name) {
   status(`Connecting to ${name}…`);
   try {
@@ -837,7 +981,9 @@ async function connectOnly(name) {
 }
 async function disconnect(name) {
   const open = terms().filter((t) => t.conn === name && !t.ended).length;
-  if (open && !(await dialog.ask(`Disconnect ${name}? ${open} open terminal${open > 1 ? "s" : ""} will end.`, { title: "Disconnect", kind: "warning" }))) return;
+  const tunnels = (await call("tunnels_list", { name }).catch(() => [])).filter((t) => t.status).length;
+  const ends = [open ? `${open} open terminal${open > 1 ? "s" : ""}` : null, tunnels ? `${tunnels} tunnel${tunnels > 1 ? "s" : ""}` : null].filter(Boolean).join(" and ");
+  if (ends && !(await dialog.ask(`Disconnect ${name}? ${ends} will end.`, { title: "Disconnect", kind: "warning" }))) return;
   try { await call("disconnect", { name }); } catch (e) { toast(e.message, "bad"); }
   state.connected.delete(name);
   state.metrics.delete(name);
@@ -930,7 +1076,7 @@ function editConnection(c) {
       row("Tags", fields.tags),
       row("Notes", fields.notes),
       row("Traffic quota", h("div", { class: "row nowrap" }, fields.quota, h("span", { class: "hint" }, "reset day"), fields.reset)),
-      h("div", { class: "hint full" }, "Passwords are asked for when connecting, and not saved unless you turn that on: termirustin password NAME on. Unknown host keys are shown for you to confirm.")),
+      h("div", { class: "hint full" }, "Passwords are asked for when connecting, and not saved unless you turn that on in the connection's Settings. Unknown host keys are shown for you to confirm.")),
     buttons: [
       { label: "Cancel" },
       { label: c ? "Save" : "Add", class: "primary", action: async () => {

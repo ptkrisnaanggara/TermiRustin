@@ -15,6 +15,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use termirustin_core::access::{self, AgentAccess};
 use termirustin_core::agent_link::{self, AgentShell, Request};
+use termirustin_core::alerts::Watch;
+use termirustin_core::forward::Tunnel;
 use termirustin_core::recording::{self, Recorder};
 use termirustin_core::snippets::{self, History, LineCapture};
 use termirustin_core::ssh::{ConnectOptions, Prompter};
@@ -101,6 +103,10 @@ pub struct AppState {
     agent_queue: Mutex<Vec<Request>>,
     /// Agent commands waiting for the user's approval.
     approvals: Mutex<HashMap<u64, Request>>,
+    /// Running tunnels by connection and rule; None: starting.
+    pub tunnels: Mutex<HashMap<(String, String), Option<Tunnel>>>,
+    /// What was already warned about, per server.
+    pub watches: Mutex<HashMap<String, Watch>>,
     pub monitor_prev:
         Mutex<HashMap<String, (termirustin_core::monitor::Snapshot, std::time::Instant)>>,
 }
@@ -685,6 +691,16 @@ pub async fn renamed(state: &AppState, old: &str, new: &str) {
         if t.conn == old {
             t.conn = new.to_string();
             t.history = History::for_connection(new).ok();
+        }
+    }
+    {
+        let mut tunnels = state.tunnels.lock().unwrap();
+        let mine: Vec<_> = tunnels.keys().filter(|k| k.0 == old).cloned().collect();
+        for key in mine {
+            // One that is still starting finds its entry gone and stops.
+            if let Some(Some(t)) = tunnels.remove(&key) {
+                tunnels.insert((new.to_string(), key.1), Some(t));
+            }
         }
     }
     let mut sessions = state.sessions.lock().await;

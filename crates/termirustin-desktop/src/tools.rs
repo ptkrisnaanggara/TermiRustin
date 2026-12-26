@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use termirustin_core::access::AgentAccess;
+use termirustin_core::alerts::Alerts;
+use termirustin_core::forward::{self, Forward, Tunnel};
 use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::{
     Connection, agents, ai, audit, authlog, crypto, docker, keys, monitor, netcheck, paths,
@@ -33,6 +36,9 @@ pub struct ConnView {
     proxy_jump: Option<String>,
     quota: Option<traffic::QuotaConfig>,
     netcheck: bool,
+    agent_access: AgentAccess,
+    alerts: Option<Alerts>,
+    save_password: bool,
 }
 
 fn view(c: &Connection) -> ConnView {
@@ -54,6 +60,9 @@ fn view(c: &Connection) -> ConnView {
         proxy_jump: c.proxy_jump.clone(),
         quota: c.traffic_quota.clone(),
         netcheck: c.netcheck,
+        agent_access: c.agent_access,
+        alerts: c.alerts.clone(),
+        save_password: c.save_password,
     }
 }
 
@@ -88,6 +97,9 @@ pub async fn save_connection(
 ) -> R<()> {
     let name = form.name.trim().to_string();
     if let Some(before) = store_connection(form, original.as_deref())? {
+        if find(&name).is_ok_and(|c| c.destination() != before.destination()) {
+            stop_tunnels(&state, &before.name);
+        }
         forget_password(&app, before);
     }
     if let Some(old) = original.filter(|old| *old != name) {
@@ -180,8 +192,168 @@ pub fn delete_connection(app: AppHandle, name: String) -> R<()> {
         .remove(&name)
         .ok_or_else(|| format!("no saved connection named '{name}'"))?;
     store.save().map_err(err)?;
+    stop_tunnels(&app.state::<AppState>(), &name);
     forget_password(&app, old);
     Ok(())
+}
+
+fn change(name: &str, f: impl FnOnce(&mut Connection)) -> R<Connection> {
+    let mut store = load_store()?;
+    let c = store
+        .get_mut(name)
+        .ok_or_else(|| format!("no saved connection named '{name}'"))?;
+    f(c);
+    let changed = c.clone();
+    store.save().map_err(err)?;
+    Ok(changed)
+}
+
+/// What AI agents may do on a server.
+#[tauri::command]
+pub fn set_agent_access(name: String, level: AgentAccess) -> R<()> {
+    change(&name, |c| c.agent_access = level).map(drop)
+}
+
+/// Keep the login password in the system's password store, from the next
+/// login on; or delete it.
+#[tauri::command]
+pub fn set_save_password(app: AppHandle, name: String, value: bool) -> R<()> {
+    let mut old = change(&name, |c| c.save_password = value)?;
+    if !value {
+        old.save_password = true;
+        forget_password(&app, old);
+    }
+    Ok(())
+}
+
+/// Percentages to warn from; None: no warnings.
+#[tauri::command]
+pub fn set_alerts(state: State<'_, AppState>, name: String, limits: Option<Alerts>) -> R<()> {
+    let limits = limits.filter(|a| a.cpu.is_some() || a.memory.is_some() || a.disk.is_some());
+    if let Some(a) = &limits
+        && [a.cpu, a.memory, a.disk]
+            .into_iter()
+            .flatten()
+            .any(|v| !(1..=100).contains(&v))
+    {
+        return Err("limits are percentages from 1 to 100".into());
+    }
+    change(&name, |c| c.alerts = limits)?;
+    state.watches.lock().unwrap().remove(&name);
+    Ok(())
+}
+
+// ---------- tunnels ----------
+
+#[derive(Serialize)]
+pub struct TunnelView {
+    rule: String,
+    kind: forward::Kind,
+    listen: String,
+    target: String,
+    /// Other computers can use the port.
+    public: bool,
+    /// None: off.
+    status: Option<forward::Status>,
+}
+
+/// The saved rules of a connection and whether they are running.
+#[tauri::command]
+pub fn tunnels_list(state: State<'_, AppState>, name: String) -> R<Vec<TunnelView>> {
+    let conn = find(&name)?;
+    let running = state.tunnels.lock().unwrap();
+    Ok(conn
+        .forwards
+        .iter()
+        .map(|f| {
+            let rule = f.to_string();
+            TunnelView {
+                status: running.get(&(name.clone(), rule.clone())).map(|t| {
+                    t.as_ref()
+                        .map_or(forward::Status::Connecting, Tunnel::status)
+                }),
+                rule,
+                kind: f.kind,
+                listen: format!("{}:{}", f.bind, f.port),
+                target: match f.kind {
+                    forward::Kind::Dynamic => String::new(),
+                    _ => format!("{}:{}", f.host, f.host_port),
+                },
+                public: f.is_public(),
+            }
+        })
+        .collect())
+}
+
+/// Save a rule, written as for `ssh -L`, `-R` or `-D`.
+#[tauri::command]
+pub fn tunnel_add(name: String, kind: forward::Kind, spec: String) -> R<()> {
+    let rule = Forward::parse(kind, &spec).map_err(err)?;
+    if find(&name)?.forwards.contains(&rule) {
+        return Err(format!("{rule} is already there"));
+    }
+    change(&name, |c| c.forwards.push(rule)).map(drop)
+}
+
+/// Stop a rule and delete it.
+#[tauri::command]
+pub fn tunnel_remove(state: State<'_, AppState>, name: String, rule: String) -> R<()> {
+    change(&name, |c| c.forwards.retain(|f| f.to_string() != rule))?;
+    state.tunnels.lock().unwrap().remove(&(name, rule));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tunnel_start(app: AppHandle, name: String, rule: String) -> R<()> {
+    let conn = find(&name)?;
+    let forward = conn
+        .forwards
+        .iter()
+        .find(|f| f.to_string() == rule)
+        .cloned()
+        .ok_or_else(|| format!("'{name}' has no rule {rule}"))?;
+    let state = app.state::<AppState>();
+    let key = (name.clone(), rule);
+    {
+        let mut tunnels = state.tunnels.lock().unwrap();
+        match tunnels.get(&key) {
+            // One that gave up may be started again.
+            Some(Some(t)) if matches!(t.status(), forward::Status::Failed { .. }) => {}
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        tunnels.insert(key.clone(), None);
+    }
+    let started = async {
+        let session = session(&app, &name).await?;
+        let connect = forward::connector(conn, Default::default(), Some(session));
+        Tunnel::start(forward, connect).await.map_err(err)
+    }
+    .await;
+    let mut tunnels = state.tunnels.lock().unwrap();
+    // Stopped in the meantime: not wanted any more.
+    if !matches!(tunnels.get(&key), Some(None)) {
+        return Ok(());
+    }
+    match started {
+        Ok(t) => {
+            tunnels.insert(key, Some(t));
+            Ok(())
+        }
+        Err(e) => {
+            tunnels.remove(&key);
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn tunnel_stop(state: State<'_, AppState>, name: String, rule: String) {
+    state.tunnels.lock().unwrap().remove(&(name, rule));
+}
+
+fn stop_tunnels(state: &AppState, name: &str) {
+    state.tunnels.lock().unwrap().retain(|k, _| k.0 != name);
 }
 
 #[tauri::command]
@@ -340,9 +512,11 @@ pub async fn connected(state: State<'_, AppState>) -> R<Vec<String>> {
         .collect())
 }
 
-/// Disconnect from a server (its open terminals end too).
+/// Disconnect from a server (its open terminals and tunnels end too).
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>, name: String) -> R<()> {
+    // They would connect again.
+    stop_tunnels(&state, &name);
     let session = state.sessions.lock().await.remove(&name);
     if let Some(s) = session {
         let _ = s.close().await;
@@ -355,6 +529,14 @@ pub async fn disconnect(state: State<'_, AppState>, name: String) -> R<()> {
 #[derive(Serialize)]
 pub struct MonitorView {
     metrics: monitor::Metrics,
+    /// What crossed a limit of the connection's alerts, or is back to normal.
+    alerts: Vec<AlertView>,
+}
+
+#[derive(Serialize)]
+pub struct AlertView {
+    text: String,
+    raised: bool,
 }
 
 #[tauri::command]
@@ -370,8 +552,20 @@ pub async fn monitor_sample(app: AppHandle, name: String) -> R<MonitorView> {
         }
         None => monitor::Metrics::between(None, &snap, 1.0),
     };
+    let mut alerts = Vec::new();
+    // The first sample only has the average since boot.
+    if prev.is_some()
+        && let Some(limits) = find(&name)?.alerts
+    {
+        let mut watches = state.watches.lock().unwrap();
+        let watch = watches.entry(name.clone()).or_default();
+        alerts.extend(watch.check(&limits, &metrics).iter().map(|a| AlertView {
+            text: a.to_string(),
+            raised: a.raised,
+        }));
+    }
     state.monitor_prev.lock().unwrap().insert(name, (snap, now));
-    Ok(MonitorView { metrics })
+    Ok(MonitorView { metrics, alerts })
 }
 
 #[tauri::command]

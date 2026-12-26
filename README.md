@@ -114,9 +114,13 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
 - **Daftar koneksi**: kartu per server dengan badge OS, status *Live*, CPU/memori ringkas, Favorites di atas,
   pencarian (`Ctrl/⌘F`). Tambah koneksi lewat form, atau impor `~/.ssh/config`.
 - **Halaman koneksi**: kartu utama (nama · OS, favorit, Connected/Disconnect), tombol besar Terminal / Files /
-  Containers / Logs, **Real-time Monitor** (cincin CPU, memori, load; grafik CPU dan jaringan; disk),
+  Containers / Logs, **Real-time Monitor** (cincin CPU, memori, load; grafik CPU dan jaringan; semua disk),
   **Server Specs** (OS, kernel, CPU, memori, virtualisasi, uptime), **Monitoring Tasks** (cek jaringan
-  terjadwal), dan pengaturan (*Use key login*, izin agen AI, cek jaringan).
+  terjadwal), dan pengaturan (*Use key login*, izin dan tingkat akses agen AI, simpan password, batas
+  peringatan, cek jaringan). Peringatan muncul selama monitor server itu tampil; untuk memantau terus,
+  jalankan `termirustin alert watch`.
+- **Tunnels** di halaman koneksi: tambah, nyalakan, dan matikan port forwarding (Local, Remote, SOCKS5)
+  beserta statusnya. Disconnect juga menghentikan tunnel.
 - **Terminal bertab** (xterm.js): warna, `vim`/`htop`, scrollback 10.000 baris. Toolbar dan pintasan
   (`Ctrl+Shift+…` di Linux/Windows, `⌘…` di macOS): `J` riwayat, `S` snippet (dengan isian
   `{{placeholder}}`), `K` perintah dari AI (dimasukkan ke prompt, tidak dijalankan), `L` panel
@@ -126,8 +130,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   (tab berikutnya, atau tab baru ke server yang sama). Klik panel untuk memindah fokus.
 - **`rz`/`sz` di tab terminal**: `sz FILE` di server menyimpan file ke folder Downloads (aplikasi bertanya dulu); `rz` membuka
   dialog pilih file. Progres tampil di atas terminal, dengan tombol Cancel.
-- **Prompt aman**: password dan kode 2FA ditanyakan di dialog. Password hanya disimpan bila Anda memintanya
-  untuk koneksi itu (`termirustin password NAMA on`); host key yang belum
+- **Prompt aman**: password dan kode 2FA ditanyakan di dialog. Password hanya disimpan bila Anda
+  menyalakannya di Settings koneksi itu; host key yang belum
   dikenal ditampilkan dengan fingerprint dan harus dikonfirmasi.
 - **Files**: dua panel (komputer ini ↔ server) dengan kolom izin, daftar transfer, *drag & drop* untuk
   upload, buat folder, hapus, dan edit file teks remote langsung di aplikasi. Folder disalin beserta
