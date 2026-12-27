@@ -1,10 +1,13 @@
 //! Warnings when a server runs out of CPU, memory or disk space.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::monitor::Metrics;
+use crate::forward::Connector;
+use crate::monitor::{self, Metrics};
 
 /// Percentages from which to warn; None: not watched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +105,79 @@ impl Watch {
             });
         }
         out
+    }
+}
+
+/// Something to tell the user about a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Event {
+    pub server: String,
+    pub text: String,
+    /// False when it is good news.
+    pub raised: bool,
+}
+
+/// Failed checks in a row before saying so: a laptop that wakes up, or a
+/// short network problem, is no news about the server.
+const UNREACHABLE: u32 = 2;
+
+/// Check a server again and again, and `tell` what changes. Ends only when
+/// the login is refused: asking again would only repeat that.
+pub async fn watch<F, Fut>(
+    server: &str,
+    limits: &Alerts,
+    connect: Connector,
+    every: Duration,
+    tell: F,
+) where
+    F: Fn(Event) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let say = |text: String, raised| {
+        tell(Event {
+            server: server.into(),
+            text,
+            raised,
+        })
+    };
+    let mut state = Watch::default();
+    let mut last: Option<(monitor::Snapshot, Instant)> = None;
+    let mut failures = 0;
+    loop {
+        let check = async {
+            let s = connect().await?;
+            tokio::time::timeout(Duration::from_secs(30), monitor::sample(&s))
+                .await
+                .context("no answer in 30 seconds")?
+        };
+        match check.await {
+            Ok(snap) => {
+                if std::mem::take(&mut failures) >= UNREACHABLE {
+                    say("is reachable again".into(), false).await;
+                }
+                let now = Instant::now();
+                // The first sample only has the average since boot.
+                if let Some((prev, at)) = &last {
+                    let secs = now.duration_since(*at).as_secs_f64();
+                    let m = Metrics::between(Some(prev), &snap, secs);
+                    for alert in state.check(limits, &m) {
+                        say(alert.to_string(), alert.raised).await;
+                    }
+                }
+                last = Some((snap, now));
+            }
+            Err(e) => {
+                failures += 1;
+                let refused = crate::ssh::refused(&e);
+                if failures == UNREACHABLE || (refused && failures < UNREACHABLE) {
+                    say(format!("cannot be checked: {e:#}"), true).await;
+                }
+                if refused {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(every).await;
     }
 }
 

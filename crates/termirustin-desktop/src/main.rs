@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about;
+mod background;
 mod providers;
 mod term;
 mod tools;
@@ -20,6 +21,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(term::AppState::default())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -54,11 +56,18 @@ fn main() {
         })
         .setup(|app| {
             term::start_agent_link(app.handle().clone());
+            background::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             about::about,
             about::open_link,
+            background::notify_settings,
+            background::notify_background,
+            background::notify_telegram,
+            background::notify_webhook,
+            background::notify_off,
+            background::notify_test,
             term::answer_prompt,
             term::open_terminal,
             term::term_write,

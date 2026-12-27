@@ -20,7 +20,7 @@ so a given build uses a subset of it.
 
 Full text: `third_party/security-audit-skill/LICENSE`.
 
-## Rust crates (776)
+## Rust crates (785)
 
 | Crate | Version | License | Source |
 |---|---|---|---|
@@ -351,6 +351,7 @@ Full text: `third_party/security-audit-skill/LICENSE`.
 | log | 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
 | lru | 0.18.5 | MIT | https://github.com/jeromefroe/lru-rs.git |
 | lru-slab | 0.1.3 | MIT OR Apache-2.0 OR Zlib | https://github.com/Ralith/lru-slab |
+| mac-notification-sys | 0.6.16 | MIT/Apache-2.0 | https://github.com/h4llow3En/mac-notification-sys |
 | mac_address | 1.2.2 | MIT OR Apache-2.0 | https://github.com/repnop/mac_address |
 | markup5ever | 0.40.0 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | md5 | 0.8.1 | Apache-2.0 OR MIT | https://github.com/stainless-steel/md5 |
@@ -376,6 +377,7 @@ Full text: `third_party/security-audit-skill/LICENSE`.
 | nix | 0.32.0 | MIT | https://github.com/nix-rust/nix |
 | nom | 7.1.3 | MIT | https://github.com/Geal/nom |
 | nom | 8.0.0 | MIT | https://github.com/rust-bakery/nom |
+| notify-rust | 4.19.1 | MIT OR Apache-2.0 | https://github.com/hoodie/notify-rust |
 | num | 0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-num/num |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint |
 | num-bigint | 0.5.1 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint |
@@ -610,11 +612,13 @@ Full text: `third_party/security-audit-skill/LICENSE`.
 | tauri-plugin-clipboard-manager | 2.5.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-plugin-dialog | 2.9.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-plugin-fs | 2.8.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
+| tauri-plugin-notification | 2.8.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-plugin-opener | 2.7.3 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-runtime | 2.13.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-runtime-wry | 2.14.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-utils | 2.11.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-winres | 0.3.7 | MIT | https://github.com/tauri-apps/winres |
+| tauri-winrt-notification | 0.8.1 | MIT OR Apache-2.0 | https://github.com/tauri-apps/winrt-notification |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | tendril | 0.5.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | termina | 0.3.3 | MIT OR MPL-2.0 | https://github.com/helix-editor/termina |
@@ -776,10 +780,13 @@ Full text: `third_party/security-audit-skill/LICENSE`.
 | yoke-derive | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zbus | 4.4.0 | MIT | https://github.com/dbus2/zbus/ |
 | zbus | 5.19.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| zbus | 6.9.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | zbus_macros | 4.4.0 | MIT | https://github.com/dbus2/zbus/ |
 | zbus_macros | 5.19.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| zbus_macros | 6.9.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | zbus_names | 3.0.0 | MIT | https://github.com/dbus2/zbus/ |
 | zbus_names | 4.3.5 | MIT | https://github.com/z-galaxy/zbus/ |
+| zbus_utils | 6.2.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | zcheapstr | 1.4.0 | MIT | https://github.com/z-galaxy/zcheapstr/ |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
@@ -792,6 +799,8 @@ Full text: `third_party/security-audit-skill/LICENSE`.
 | zerovec-derive | 0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zlib-rs | 0.6.10 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
+| zocket | 0.2.2 | MIT | https://github.com/z-galaxy/zocket |
+| zruntime | 0.2.5 | MIT | https://github.com/z-galaxy/zruntime |
 | zune-core | 0.5.5 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
 | zune-jpeg | 0.5.17 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
 | zvariant | 4.2.0 | MIT | https://github.com/dbus2/zbus/ |

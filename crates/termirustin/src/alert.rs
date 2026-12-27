@@ -1,12 +1,14 @@
 //! `termirustin alert`: warnings about CPU, memory and disk space.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use termirustin_core::alerts::{Alerts, Watch};
-use termirustin_core::ssh::{Unattended, refused};
-use termirustin_core::{Connection, SshSession, Store, monitor};
+use termirustin_core::alerts::{self, Alerts, Event};
+use termirustin_core::notify::{self, Channel};
+use termirustin_core::{Prompter, Store, forward};
+
+use crate::prompt::TerminalPrompter;
 
 #[derive(Subcommand)]
 pub enum AlertCmd {
@@ -38,6 +40,39 @@ pub enum AlertCmd {
         #[arg(long)]
         exec: Option<String>,
     },
+    /// Send alerts to Telegram or a webhook as well.
+    Notify {
+        #[command(subcommand)]
+        action: NotifyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum NotifyCmd {
+    /// Through your own bot; asks for its token. For services without a
+    /// password store: set $TERMIRUSTIN_TELEGRAM_TOKEN and
+    /// $TERMIRUSTIN_TELEGRAM_CHAT instead.
+    Telegram {
+        /// A number, or @channel. Write to the bot first.
+        #[arg(allow_hyphen_values = true)]
+        chat: String,
+    },
+    /// Slack, Discord, or any address that takes JSON; asks for it. For
+    /// services without a password store: set $TERMIRUSTIN_WEBHOOK_URL.
+    Webhook,
+    /// Stop using a channel, and delete its secret.
+    Off {
+        channel: ChannelArg,
+    },
+    Status,
+    /// Send a test message.
+    Test,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum ChannelArg {
+    Telegram,
+    Webhook,
 }
 
 pub async fn command(store: &mut Store, action: AlertCmd) -> Result<()> {
@@ -82,6 +117,7 @@ pub async fn command(store: &mut Store, action: AlertCmd) -> Result<()> {
             }
             Ok(())
         }
+        AlertCmd::Notify { action } => notify_command(action).await,
         AlertCmd::Watch { names, every, exec } => {
             let mut conns = Vec::new();
             for n in &names {
@@ -100,14 +136,19 @@ pub async fn command(store: &mut Store, action: AlertCmd) -> Result<()> {
                 bail!("no connection has alerts; see `termirustin alert set --help`");
             }
             eprintln!("Watching {} servers every {every}s.", conns.len());
+            for c in notify::active()? {
+                eprintln!("Alerts also go to {c}.");
+            }
             let mut jobs = tokio::task::JoinSet::new();
             for c in conns {
-                jobs.spawn(watch(
-                    c,
-                    store.clone(),
-                    Duration::from_secs(every),
-                    exec.clone(),
-                ));
+                let exec = exec.clone();
+                jobs.spawn(async move {
+                    let limits = c.alerts.clone().unwrap_or_default();
+                    let name = c.name.clone();
+                    let connect = forward::connector(c, crate::options(), None);
+                    let every = Duration::from_secs(every);
+                    alerts::watch(&name, &limits, connect, every, |e| say(e, exec.clone())).await;
+                });
             }
             while jobs.join_next().await.is_some() {}
             bail!("no server left to watch")
@@ -128,9 +169,17 @@ fn describe(a: &Alerts) -> String {
     .join(", ")
 }
 
-async fn say(conn: &Connection, text: &str, exec: Option<&str>) {
+async fn say(event: Event, exec: Option<String>) {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    println!("{now}  {:<20} {text}", conn.name);
+    println!("{now}  {:<20} {}", event.server, event.text);
+    // On its own: the next check does not wait for a slow service.
+    let sent = event.clone();
+    tokio::spawn(async move {
+        match notify::send(&sent).await {
+            Ok(failed) => complain(&failed),
+            Err(e) => eprintln!("the alert could not be sent: {e:#}"),
+        }
+    });
     let Some(command) = exec else { return };
     let (shell, flag) = if cfg!(windows) {
         ("cmd", "/C")
@@ -139,9 +188,12 @@ async fn say(conn: &Connection, text: &str, exec: Option<&str>) {
     };
     // Through the environment: a mount point's name is not part of the command.
     let done = tokio::process::Command::new(shell)
-        .args([flag, command])
-        .env("TERMIRUSTIN_SERVER", &conn.name)
-        .env("TERMIRUSTIN_ALERT", text)
+        .args([flag, &command])
+        .env("TERMIRUSTIN_SERVER", &event.server)
+        .env("TERMIRUSTIN_ALERT", &event.text)
+        // The command has no use for them.
+        .env_remove(notify::TOKEN_VAR)
+        .env_remove(notify::WEBHOOK_VAR)
         .stdin(std::process::Stdio::null())
         .status()
         .await;
@@ -150,52 +202,53 @@ async fn say(conn: &Connection, text: &str, exec: Option<&str>) {
     }
 }
 
-async fn watch(conn: Connection, store: Store, every: Duration, exec: Option<String>) {
-    let exec = exec.as_deref();
-    let limits = conn.alerts.clone().unwrap_or_default();
-    let mut state = Watch::default();
-    let mut session: Option<SshSession> = None;
-    let mut last: Option<(monitor::Snapshot, Instant)> = None;
-    let mut down = false;
-    loop {
-        let check = async {
-            let s = match session.take().filter(|s| !s.is_closed()) {
-                Some(s) => s,
-                None => {
-                    let asks = std::sync::Arc::new(Unattended::default());
-                    SshSession::connect(&conn, &store, &crate::options(), asks).await?
-                }
+fn complain(failed: &[notify::Failure]) {
+    for f in failed {
+        eprintln!("{} did not get the message: {}", f.channel, f.error);
+    }
+}
+
+async fn notify_command(action: NotifyCmd) -> Result<()> {
+    let ask = |prompt: &str| TerminalPrompter.secret(prompt).context("nothing entered");
+    match action {
+        NotifyCmd::Telegram { chat } => {
+            let token = ask("Bot token from @BotFather: ")?;
+            notify::set_telegram(Some(&token), &chat)?;
+            println!("Alerts go to Telegram. Try it: termirustin alert notify test");
+        }
+        NotifyCmd::Webhook => {
+            notify::set_webhook(&ask("Webhook address: ")?)?;
+            println!("Alerts go to the webhook. Try it: termirustin alert notify test");
+        }
+        NotifyCmd::Off { channel } => {
+            let channel = match channel {
+                ChannelArg::Telegram => Channel::Telegram,
+                ChannelArg::Webhook => Channel::Webhook,
             };
-            let snap = tokio::time::timeout(Duration::from_secs(30), monitor::sample(&s))
-                .await
-                .context("no answer in 30 seconds")??;
-            anyhow::Ok((s, snap))
-        };
-        match check.await {
-            Ok((s, snap)) => {
-                session = Some(s);
-                if std::mem::take(&mut down) {
-                    say(&conn, "is reachable again", exec).await;
-                }
-                // The first sample only has the average since boot.
-                if let Some((prev, at)) = &last {
-                    let secs = at.elapsed().as_secs_f64();
-                    let m = monitor::Metrics::between(Some(prev), &snap, secs);
-                    for alert in state.check(&limits, &m) {
-                        say(&conn, &alert.to_string(), exec).await;
-                    }
-                }
-                last = Some((snap, Instant::now()));
-            }
-            Err(e) => {
-                if !std::mem::replace(&mut down, true) {
-                    say(&conn, &format!("cannot be checked: {e:#}"), exec).await;
-                }
-                if refused(&e) {
-                    return; // asking again would only repeat the failed login
-                }
+            notify::turn_off(channel)?;
+            println!("{channel} is off, and its secret is deleted.");
+        }
+        NotifyCmd::Status => {
+            let on = notify::active()?;
+            for c in [Channel::Telegram, Channel::Webhook] {
+                println!(
+                    "{:<10} {}",
+                    c.to_string(),
+                    if on.contains(&c) { "on" } else { "off" }
+                );
             }
         }
-        tokio::time::sleep(every).await;
+        NotifyCmd::Test => {
+            if notify::active()?.is_empty() {
+                bail!("nothing is set up; see `termirustin alert notify --help`");
+            }
+            let failed = notify::test().await?;
+            complain(&failed);
+            if !failed.is_empty() {
+                bail!("the test message did not arrive everywhere");
+            }
+            println!("Sent.");
+        }
     }
+    Ok(())
 }

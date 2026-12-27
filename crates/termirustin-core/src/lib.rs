@@ -16,6 +16,7 @@ pub mod forward;
 pub mod keys;
 pub mod monitor;
 pub mod netcheck;
+pub mod notify;
 pub mod paths;
 pub mod profile;
 pub mod providers;

@@ -34,7 +34,7 @@ dan open source.
 | Port forwarding | `tunnel open NAMA -L 8080:localhost:80`, `tunnel add/list/remove` | `-L`, `-R`, dan `-D` (SOCKS5) seperti `ssh`. Aturan bisa disimpan per koneksi; tersambung lagi sendiri bila koneksi putus. Lihat [Port forwarding](#port-forwarding) |
 | Jump host | `add ... -J bastion` | ProxyJump bertingkat lewat `direct-tcpip` |
 | Monitoring | `monitor NAMA [--json]` | CPU, memori, swap, disk, load, uptime, RX/TX per detik + grafik. Di dalam container (cgroup v2), CPU dan memori memakai batas container itu sendiri |
-| Peringatan | `alert set NAMA --cpu 90 --memory 90 --disk 85`, `alert watch` | Memberi tahu saat CPU, memori, atau disk terlalu penuh, dan saat pulih. Lihat [Peringatan server](#peringatan-server) |
+| Peringatan | `alert set NAMA --cpu 90 --memory 90 --disk 85`, `alert watch`, `alert notify` | Memberi tahu saat CPU, memori, atau disk terlalu penuh, dan saat pulih; bisa juga ke Telegram atau webhook. Lihat [Peringatan server](#peringatan-server) |
 | Audit keamanan | `audit NAMA` | Membaca log auth SSH (read-only); menandai IP brute-force dan **login berhasil setelah banyak gagal** |
 | Docker | `docker NAMA ps/stats/logs/start/stop/restart`, `docker NAMA compose ls/start/stop/restart` | Nama divalidasi, tidak bisa disisipi perintah shell |
 | SFTP | `sftp NAMA ls/get/put/mv/chmod/rm/mkdir` | Dengan progres. `get`/`put` yang terputus dilanjutkan dengan perintah yang sama; `mv` tidak pernah menimpa; `rm -r` bertanya dulu |
@@ -117,8 +117,10 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   Containers / Logs, **Real-time Monitor** (cincin CPU, memori, load; grafik CPU dan jaringan; semua disk),
   **Server Specs** (OS, kernel, CPU, memori, virtualisasi, uptime), **Monitoring Tasks** (cek jaringan
   terjadwal), dan pengaturan (*Use key login*, izin dan tingkat akses agen AI, simpan password, batas
-  peringatan, cek jaringan). Peringatan muncul selama monitor server itu tampil; untuk memantau terus,
-  jalankan `termirustin alert watch`.
+  peringatan, cek jaringan).
+- **Peringatan di latar belakang**: selama aplikasi terbuka (juga saat jendelanya diperkecil), setiap server yang
+  punya batas diperiksa tiap menit. Hasilnya muncul di jendela, sebagai notifikasi sistem bila jendela tidak
+  aktif, dan di Telegram atau webhook bila diatur di **Settings → Alerts**. Menutup jendela menghentikannya.
 - **Tunnels** di halaman koneksi: tambah, nyalakan, dan matikan port forwarding (Local, Remote, SOCKS5)
   beserta statusnya. Disconnect juga menghentikan tunnel.
 - **Terminal bertab** (xterm.js): warna, `vim`/`htop`, scrollback 10.000 baris. Toolbar dan pintasan
@@ -210,7 +212,22 @@ termirustin alert watch --every 60 --exec 'notify-send "$TERMIRUSTIN_SERVER" "$T
 
 `alert watch` berjalan terus dan memeriksa setiap koneksi yang punya batas, tanpa pernah menampilkan
 prompt: login sekali dulu, dengan key atau password yang disimpan. Kalau login ditolak, server itu
-tidak dicoba lagi. `--exec` menjalankan perintah di komputer ini untuk tiap pesan.
+tidak dicoba lagi. Server yang tidak terjangkau dilaporkan setelah dua pemeriksaan gagal berturut-turut.
+`--exec` menjalankan perintah di komputer ini untuk tiap pesan.
+
+Kirim juga ke Telegram atau webhook (berlaku untuk `alert watch` dan aplikasi desktop):
+
+```bash
+termirustin alert notify telegram 123456789   # menanyakan token bot dari @BotFather
+termirustin alert notify webhook              # menanyakan alamat: Slack, Discord, atau penerima JSON lain
+termirustin alert notify test                 # kirim pesan percobaan
+termirustin alert notify status
+termirustin alert notify off telegram         # berhenti dan hapus token-nya
+```
+
+Token bot dan alamat webhook disimpan di penyimpanan password sistem. Untuk service di komputer tanpa
+penyimpanan itu, pakai variabel `TERMIRUSTIN_TELEGRAM_TOKEN` dan `TERMIRUSTIN_TELEGRAM_CHAT`, atau
+`TERMIRUSTIN_WEBHOOK_URL`. Kalau `alert watch` dan aplikasi desktop berjalan bersamaan, pesannya datang dua kali.
 
 ## Pengecekan jaringan terjadwal
 

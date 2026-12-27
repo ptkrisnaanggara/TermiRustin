@@ -240,6 +240,7 @@ pub fn set_alerts(state: State<'_, AppState>, name: String, limits: Option<Alert
     }
     change(&name, |c| c.alerts = limits)?;
     state.watches.lock().unwrap().remove(&name);
+    state.alerts_changed.notify_one();
     Ok(())
 }
 
@@ -553,8 +554,10 @@ pub async fn monitor_sample(app: AppHandle, name: String) -> R<MonitorView> {
         None => monitor::Metrics::between(None, &snap, 1.0),
     };
     let mut alerts = Vec::new();
-    // The first sample only has the average since boot.
+    // The first sample only has the average since boot. The background
+    // checks do this when they are on.
     if prev.is_some()
+        && !crate::background::enabled()
         && let Some(limits) = find(&name)?.alerts
     {
         let mut watches = state.watches.lock().unwrap();

@@ -352,6 +352,7 @@ listen("prompt", (ev) => {
   }
 });
 listen("notice", (ev) => toast(ev.payload));
+listen("alert", (ev) => toast(`${ev.payload.server}: ${ev.payload.text}`, ev.payload.raised ? "bad" : "ok"));
 
 // ---------- state ----------
 
@@ -929,7 +930,7 @@ function editAlerts(c) {
     title: `Alerts for ${c.name}`,
     body: h("div", { class: "form" },
       ALERT_PARTS.map(([k, label]) => [h("label", {}, label), h("div", { class: "row nowrap" }, fields[k], h("span", { class: "hint" }, "% or more"))]),
-      h("div", { class: "hint full" }, "Leave a field empty to not watch it. This window warns while it shows the server's monitor; to be warned at any time, run: termirustin alert watch")),
+      h("div", { class: "hint full" }, "Leave a field empty to not watch it. The server is checked every minute while this app is open; Settings has more on how you are told. It needs a login that asks nothing: a key, a saved password, or a connection you have open.")),
     buttons: [
       { label: "Cancel" },
       c.alerts ? { label: "Turn off", action: () => save(null) } : null,
@@ -2444,6 +2445,61 @@ sections.sync = {
 
 // ---------- settings ----------
 
+/** How alerts reach the user. The token and the webhook's address are never sent back to this window. */
+async function renderNotify(card) {
+  let s;
+  try { s = await call("notify_settings"); } catch (e) { fill(card, h("div", { class: "alert bad" }, e.message)); return; }
+  const again = () => renderNotify(card);
+  const turnOff = async (channel, label) => {
+    if (!(await dialog.ask(`Stop sending alerts to ${label} and delete its secret?`, { title: "Turn off", kind: "warning" }))) return;
+    try { await call("notify_off", { channel }); } catch (e) { toast(e.message, "bad"); }
+    await again();
+  };
+  const row = (label, on, detail, edit, channel) => h("div", { class: "kv-row" },
+    h("span", { class: "k" }, label), h("span", { class: "v" }, on ? detail : "Off"),
+    h("button", { class: "small", onclick: edit }, on ? "Change" : "Set up"),
+    on ? h("button", { class: "small", onclick: () => turnOff(channel, label) }, "Turn off") : null);
+  const test = h("button", { onclick: async () => {
+    test.disabled = true;
+    try { await call("notify_test"); toast("Sent. Check that it arrived.", "ok"); } catch (e) { toast(e.message, "bad"); }
+    test.disabled = false;
+  } }, "Send a test message");
+  fill(card,
+    h("div", { class: "card-head" }, icon("clock"), h("h2", {}, "Alerts")),
+    h("div", { class: "kv-row" }, h("span", { class: "k" }, "Check servers in the background"),
+      h("label", { class: "switch", style: "margin-left:auto" }, h("input", { type: "checkbox", "aria-label": "Check servers in the background", checked: s.background, onchange: async (e) => {
+        try { await call("notify_background", { on: e.target.checked }); } catch (x) { toast(x.message, "bad"); }
+        await again();
+      } }))),
+    h("div", { class: "hint" }, s.background
+      ? "Every server with alerts is checked once a minute while this app is open, also when its window is minimized. Closing the window ends it; for a service, use: termirustin alert watch"
+      : "Only the server whose monitor is on screen is checked, and warnings only show in this window."),
+    row("Telegram", s.telegram, `Chat ${s.telegram_chat || "from the environment"}`, () => editTelegram(s, again), "telegram"),
+    row("Webhook", s.webhook, "On", () => editWebhook(again), "webhook"),
+    h("div", { class: "hint" }, "They get the server's name and the warning's text, which can include its address when it cannot be reached."),
+    s.telegram || s.webhook ? h("div", { class: "row-btns" }, test) : null);
+}
+function editTelegram(s, done) {
+  const token = h("input", { type: "password", autocomplete: "off", placeholder: s.telegram_chat ? "Leave empty to keep the current one" : "123456:ABC-def…" });
+  const chat = h("input", { value: s.telegram_chat || "", placeholder: "123456789 or @channel" });
+  modal({
+    title: "Alerts through Telegram",
+    body: h("div", { class: "form" },
+      h("label", {}, "Bot token"), token, h("label", {}, "Chat"), chat,
+      h("div", { class: "hint full" }, "Create a bot with @BotFather and write to it once, or add it to a group. @userinfobot tells you your chat's number. The token is kept in your system's password store.")),
+    buttons: [{ label: "Cancel" }, { label: "Save", class: "primary", action: async () => { await call("notify_telegram", { token: token.value || null, chat: chat.value }); await done(); } }],
+  });
+}
+function editWebhook(done) {
+  const url = h("input", { type: "password", autocomplete: "off", placeholder: "https://…" });
+  modal({
+    title: "Alerts to a webhook",
+    body: h("div", { class: "form" }, h("label", {}, "Address"), url,
+      h("div", { class: "hint full" }, "Slack and Discord webhooks work as they are; any other address gets JSON with text, server, alert, raised and time. The address is kept in your system's password store.")),
+    buttons: [{ label: "Cancel" }, { label: "Save", class: "primary", action: async () => { await call("notify_webhook", { url: url.value }); await done(); } }],
+  });
+}
+
 sections.settings = {
   show() {
     const v = view("settings");
@@ -2452,6 +2508,8 @@ sections.settings = {
       const el = h("div", { class: "seg" }, options.map(([value, label]) => h("button", { class: value === current ? "on" : "", onclick: () => { onPick(value); for (const b of el.children) b.classList.toggle("on", b.textContent === label); } }, label)));
       return el;
     };
+    const alertsCard = h("div", { class: "card" });
+    renderNotify(alertsCard);
     const version = h("span", { class: "v" }, "…");
     if (T.app && T.app.getVersion) T.app.getVersion().then((x) => { version.textContent = x; }, () => { version.textContent = "—"; });
     fill(v, h("div", { class: "page narrow" },
@@ -2464,6 +2522,7 @@ sections.settings = {
             localStorage.setItem("trs.fontSize", String(n));
             for (const t of terms()) { t.term.options.fontSize = n; try { t.fit.fit(); } catch (_) {} }
           }))),
+      alertsCard,
       h("div", { class: "card" },
         h("div", { class: "card-head" }, icon("terminal"), h("h2", {}, "Keyboard")),
         h("div", { class: "grid2" },

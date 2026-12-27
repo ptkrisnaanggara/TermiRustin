@@ -14,24 +14,38 @@ const SERVICE: &str = "termirustin";
 /// The store may ask to be unlocked and its library may not be called from
 /// async code, so each call gets its own thread.
 fn with_entry<T: Send>(
-    conn: &Connection,
+    account: &str,
     f: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send,
 ) -> Result<T> {
-    let account = format!("{}@{}:{}", conn.user, conn.host, conn.port);
-    let run = || keyring::Entry::new(SERVICE, &account).and_then(f);
+    let run = || keyring::Entry::new(SERVICE, account).and_then(f);
     std::thread::scope(|s| s.spawn(run).join())
         .map_err(|_| anyhow::anyhow!("the password store failed"))?
         .context("the system's password store is not available")
 }
 
+fn account(conn: &Connection) -> String {
+    format!("{}@{}:{}", conn.user, conn.host, conn.port)
+}
+
 pub fn get(conn: &Connection) -> Option<String> {
-    with_entry(conn, |e| e.get_password())
-        .ok()
-        .filter(|p| !p.is_empty())
+    get_named(&account(conn)).ok().flatten()
 }
 
 pub fn set(conn: &Connection, password: &str) -> Result<()> {
-    with_entry(conn, |e| e.set_password(password))
+    set_named(&account(conn), password)
+}
+
+/// A secret that is not a login. Its name has no `@`, so it is never taken
+/// for one.
+pub(crate) fn get_named(name: &str) -> Result<Option<String>> {
+    with_entry(name, |e| match e.get_password() {
+        Err(keyring::Error::NoEntry) => Ok(None),
+        r => r.map(|p| Some(p).filter(|p| !p.is_empty())),
+    })
+}
+
+pub(crate) fn set_named(name: &str, secret: &str) -> Result<()> {
+    with_entry(name, |e| e.set_password(secret))
 }
 
 /// Forget the password of a connection that no longer wants it kept, unless
@@ -45,7 +59,11 @@ pub fn forget(conn: &Connection, store: &crate::Store) -> Result<()> {
 
 /// Forget a password. Fine if there is none.
 pub fn delete(conn: &Connection) -> Result<()> {
-    with_entry(conn, |e| match e.delete_credential() {
+    delete_named(&account(conn))
+}
+
+pub(crate) fn delete_named(name: &str) -> Result<()> {
+    with_entry(name, |e| match e.delete_credential() {
         Err(keyring::Error::NoEntry) => Ok(()),
         r => r,
     })

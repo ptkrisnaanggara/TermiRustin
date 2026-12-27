@@ -107,6 +107,8 @@ pub struct AppState {
     pub tunnels: Mutex<HashMap<(String, String), Option<Tunnel>>>,
     /// What was already warned about, per server.
     pub watches: Mutex<HashMap<String, Watch>>,
+    /// Limits or settings changed: the background checks look again.
+    pub alerts_changed: tokio::sync::Notify,
     pub monitor_prev:
         Mutex<HashMap<String, (termirustin_core::monitor::Snapshot, std::time::Instant)>>,
 }
@@ -199,7 +201,7 @@ pub fn find(name: &str) -> R<Connection> {
 
 /// The open connection to a saved server, unless it dropped or the profile
 /// now names another server.
-async fn open_session(state: &AppState, name: &str) -> R<Option<Arc<SshSession>>> {
+pub async fn open_session(state: &AppState, name: &str) -> R<Option<Arc<SshSession>>> {
     let store = load_store()?;
     let conn = store
         .get(name)
