@@ -354,9 +354,14 @@ mod tests {
         assert_eq!(times("Web 2").len(), 3);
         store.clean();
         assert_eq!(times("Web 2").len(), 3, "still in use");
-        let f = std::fs::File::open(store.file("Web 2")).unwrap();
+        // Windows changes the date only of a file opened for writing.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(store.file("Web 2"))
+            .unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(8 * 86_400))
             .unwrap();
+        drop(f);
         store.clean();
         assert!(!store.file("Web 2").exists());
         store.forget("Web 2").unwrap();
