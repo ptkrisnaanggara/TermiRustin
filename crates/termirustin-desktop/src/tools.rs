@@ -1031,6 +1031,7 @@ pub async fn security_audit(app: AppHandle, name: String) -> R<authlog::Report> 
 pub struct NetView {
     result: netcheck::CheckResult,
     comparisons: Vec<netcheck::Comparison>,
+    /// Oldest first, `result` included.
     history: Vec<netcheck::CheckResult>,
 }
 
@@ -1043,22 +1044,19 @@ pub async fn net_check(app: AppHandle, name: String) -> R<NetView> {
     let history = store.load(&name);
     let comparisons = netcheck::compare(&result, &history);
     store.append(&result).map_err(err)?;
-    let mut history = store.load(&name);
-    history.reverse();
     Ok(NetView {
         result,
         comparisons,
-        history,
+        history: store.load(&name),
     })
 }
 
+/// Oldest first.
 #[tauri::command]
 pub fn net_history(name: String) -> R<Vec<netcheck::CheckResult>> {
-    let mut h = netcheck::Store::default_location()
+    Ok(netcheck::Store::default_location()
         .map_err(err)?
-        .load(&name);
-    h.reverse();
-    Ok(h)
+        .load(&name))
 }
 
 // ---------- history & snippets ----------
