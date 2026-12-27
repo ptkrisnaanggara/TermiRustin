@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use termirustin_core::access::AgentAccess;
@@ -13,7 +14,7 @@ use termirustin_core::forward::{self, Forward, Tunnel};
 use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::{
     Connection, agents, ai, audit, authlog, crypto, docker, keys, monitor, netcheck, paths,
-    recording, secrets, sftp, sshconfig, sync, traffic,
+    recording, secrets, services, sftp, sshconfig, sync, traffic,
 };
 
 use crate::term::{AppState, R, err, find, load_store, session};
@@ -890,6 +891,94 @@ pub async fn docker_logs(app: AppHandle, name: String, container: String) -> R<S
     let s = session(&app, &name).await?;
     let out = s.exec(&cmd).await.map_err(err)?;
     Ok(format!("{}{}", out.stdout_str(), out.stderr_str()))
+}
+
+// ---------- services ----------
+
+#[tauri::command]
+pub async fn services_list(app: AppHandle, name: String) -> R<Vec<services::Service>> {
+    let s = session(&app, &name).await?;
+    services::list(&s).await.map_err(err)
+}
+
+/// `sure`: the user was told that it may lock them out. The password is for
+/// sudo and is not kept.
+#[tauri::command]
+pub async fn service_act(
+    app: AppHandle,
+    name: String,
+    unit: String,
+    action: services::Action,
+    sure: bool,
+    password: Option<String>,
+) -> R<ServiceDone> {
+    if !sure && let Some(why) = services::lockout(action, &unit) {
+        return Ok(ServiceDone {
+            outcome: None,
+            warning: Some(why),
+        });
+    }
+    let s = session(&app, &name).await?;
+    let outcome = services::act(&s, action, &unit, password.as_deref())
+        .await
+        .map_err(err)?;
+    Ok(ServiceDone {
+        outcome: Some(outcome),
+        warning: None,
+    })
+}
+
+#[derive(Serialize)]
+pub struct ServiceDone {
+    /// None: nothing was done, see the warning.
+    outcome: Option<services::Outcome>,
+    warning: Option<&'static str>,
+}
+
+/// A service's log and what is added to it, until `service_logs_stop` with
+/// the same id, which the window chooses.
+#[tauri::command]
+pub async fn service_logs(
+    app: AppHandle,
+    name: String,
+    unit: String,
+    id: u64,
+    on_text: Channel<String>,
+) -> R<()> {
+    let command = services::logs_command(&unit, 300, true).map_err(err)?;
+    let s = session(&app, &name).await?;
+    let task = tauri::async_runtime::spawn(async move {
+        // Whole lines only: a character may arrive in two pieces.
+        let mut rest = Vec::new();
+        let done = s
+            .exec_stream(&command, |data, _| {
+                rest.extend_from_slice(data);
+                if let Some(end) = rest.iter().rposition(|b| *b == b'\n') {
+                    let lines: Vec<u8> = rest.drain(..=end).collect();
+                    let _ = on_text.send(String::from_utf8_lossy(&lines).into_owned());
+                }
+                Ok(())
+            })
+            .await;
+        let last = String::from_utf8_lossy(&rest);
+        let why = match done {
+            Ok(_) => "The log ended.".to_string(),
+            Err(e) => err(e),
+        };
+        let _ = on_text.send(format!("{last}\n[{why}]\n"));
+    });
+    let state = app.state::<AppState>();
+    if let Some(old) = state.followed.lock().unwrap().insert(id, task) {
+        old.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn service_logs_stop(state: State<'_, AppState>, id: u64) {
+    if let Some(task) = state.followed.lock().unwrap().remove(&id) {
+        task.abort();
+    }
 }
 
 // ---------- security & network ----------

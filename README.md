@@ -37,6 +37,7 @@ dan open source.
 | Peringatan | `alert set NAMA --cpu 90 --memory 90 --disk 85`, `alert watch`, `alert notify` | Memberi tahu saat CPU, memori, atau disk terlalu penuh, dan saat pulih; bisa juga ke Telegram atau webhook. Lihat [Peringatan server](#peringatan-server) |
 | Audit keamanan | `audit NAMA` | Membaca log auth SSH (read-only); menandai IP brute-force dan **login berhasil setelah banyak gagal** |
 | Docker | `docker NAMA ps/stats/logs/start/stop/restart`, `docker NAMA compose ls/start/stop/restart` | Nama divalidasi, tidak bisa disisipi perintah shell |
+| Layanan systemd | `service NAMA ls/start/stop/restart/enable/disable`, `service NAMA logs LAYANAN [-f]` | Status, memori, dan log `journalctl` (bisa diikuti langsung). Lewat `sudo` bila bukan root; password-nya ditanyakan bila perlu dan tidak disimpan. Menghentikan SSH atau jaringan server ditanyakan dulu |
 | SFTP | `sftp NAMA ls/get/put/mv/chmod/rm/mkdir` | Dengan progres. `get`/`put` yang terputus dilanjutkan dengan perintah yang sama; `mv` tidak pernah menimpa; `rm -r` bertanya dulu |
 | SSH key | `key gen`, `key install NAMA` | Ed25519; `install` memindahkan login password ke key dalam satu langkah, lalu menguji key-nya |
 | Snippet | `snip add/ls/rm/run` | Perintah tersimpan dengan `{{placeholder}}` |
@@ -109,7 +110,7 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
 | ![Split view: dua terminal berdampingan](docs/screenshots/split-view.png) | ![Halaman About: author, lisensi, syarat penggunaan, privasi](docs/screenshots/about.png) |
 | **Split view**: dua terminal berdampingan | **About**: author, lisensi, syarat penggunaan, privasi |
 
-- **Navigasi**: Connections, Terminal, Files, Containers; di bagian *More*: Logs, Network Monitor,
+- **Navigasi**: Connections, Terminal, Files, Containers, Services; di bagian *More*: Logs, Network Monitor,
   Security, Keys, Snippets, AI Agents, Sync, Settings, About.
 - **Daftar koneksi**: kartu per server dengan badge OS, status *Live*, CPU/memori ringkas, Favorites di atas,
   pencarian (`Ctrl/⌘F`). Tambah koneksi lewat form, atau impor `~/.ssh/config`.
@@ -140,6 +141,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   seluruh isinya; symlink dilewati, dan folder tujuan yang sudah ada tidak ditimpa.
 - **Containers** (start/stop/restart, log, Compose) dengan pesan jelas kalau Docker tidak ada atau tanpa izin,
   **Security** (audit log SSH), **Network Monitor** (grafik 1 jam / 24 jam / 7 hari).
+- **Services**: layanan systemd dengan yang gagal di atas, start/stop/restart, nyala saat boot, dan log yang
+  mengalir langsung.
 - **Logs**: rekaman terenkripsi dikelompokkan per tanggal, pemutar dengan play/pause, geser waktu,
   kecepatan 1–8×, lewati jeda; cari teks di semua rekaman.
 - **Keys**: daftar key di `~/.ssh` dengan jenis dan fingerprint SHA-256, koneksi yang memakainya,
@@ -357,7 +360,7 @@ crates/
   termirustin-core/   library tanpa UI: profil, ssh_config, SSH/SFTP (russh), monitor,
                       audit log, docker, key, rekaman, AI, log audit agen, snippet,
                       cek jaringan, kuota, enkripsi (crypto), sinkronisasi, port forwarding,
-                      peringatan, izin agen, password tersimpan
+                      peringatan dan pengirimannya, layanan systemd, izin agen, password tersimpan
   termirustin/        CLI, TUI (ratatui), workspace bertab (vt100), file browser,
                       rz/sz, Agent Bridge (MCP stdio) + link ke workspace
   termirustin-desktop/ aplikasi desktop Tauri 2: backend Rust (src/) di atas core,

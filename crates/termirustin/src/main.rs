@@ -6,6 +6,7 @@ mod bridge;
 mod many;
 mod monitor_ui;
 mod prompt;
+mod service;
 mod sftp_ui;
 mod shell;
 mod tui;
@@ -189,6 +190,13 @@ enum Cmd {
         threshold: u32,
         #[arg(long)]
         json: bool,
+    },
+    /// systemd services: list, start, stop, and their logs.
+    #[command(alias = "svc")]
+    Service {
+        target: String,
+        #[command(subcommand)]
+        action: service::ServiceCmd,
     },
     /// Docker and Compose.
     Docker {
@@ -908,6 +916,12 @@ async fn run(cli: Cli) -> Result<()> {
                 print_audit(&report, threshold);
             }
             Ok(())
+        }
+
+        Cmd::Service { target, action } => {
+            let conn = store.resolve(&target)?;
+            let session = connect(&store, &conn).await?;
+            service::command(&session, action).await
         }
 
         Cmd::Docker { target, action } => {

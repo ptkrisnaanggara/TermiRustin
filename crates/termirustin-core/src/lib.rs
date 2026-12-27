@@ -22,6 +22,7 @@ pub mod profile;
 pub mod providers;
 pub mod recording;
 pub mod secrets;
+pub mod services;
 pub mod sftp;
 pub mod skills;
 pub mod snippets;

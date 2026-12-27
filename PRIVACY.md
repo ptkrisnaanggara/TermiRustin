@@ -30,7 +30,7 @@ connection with the same login still keeps it.
 **The Telegram bot token and webhook address** you set up for alerts are kept in the same password
 store. `termirustin alert notify off telegram` (or `webhook`) deletes them.
 
-**2FA codes and key passphrases are never stored.** SSH private keys stay in `~/.ssh` (or wherever
+**2FA codes, key passphrases and sudo passwords are never stored.** SSH private keys stay in `~/.ssh` (or wherever
 you keep them), and host keys you accept are added to `~/.ssh/known_hosts`, as with OpenSSH.
 TermiRustin stores no AI credentials. Signing in to an AI provider runs that provider's own
 tool (`claude auth login`, `codex login` or `ant auth login`), which keeps its credentials where

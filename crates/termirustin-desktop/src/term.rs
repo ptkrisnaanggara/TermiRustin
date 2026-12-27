@@ -109,6 +109,8 @@ pub struct AppState {
     pub watches: Mutex<HashMap<String, Watch>>,
     /// Limits or settings changed: the background checks look again.
     pub alerts_changed: tokio::sync::Notify,
+    /// Service logs being followed, by the window's number for them.
+    pub followed: Mutex<HashMap<u64, tauri::async_runtime::JoinHandle<()>>>,
     pub monitor_prev:
         Mutex<HashMap<String, (termirustin_core::monitor::Snapshot, std::time::Instant)>>,
 }

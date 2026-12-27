@@ -131,6 +131,7 @@ const ICONS = {
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>',
   terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 10 3 2.5L7 15M12.5 15H17"/>',
   folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/>',
+  gears: '<rect x="4" y="4" width="16" height="5" rx="1.5"/><path d="m5 13 4 2.5L5 18zM12 13.5h8M12 17.5h8"/>',
   box: '<path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>',
   scroll: '<path d="M7 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M9 9h6M9 13h6M9 17h3"/>',
   activity: '<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>',
@@ -489,6 +490,7 @@ const NAV = {
     ["terminal", "Terminal", "terminal"],
     ["files", "Files", "folder"],
     ["containers", "Containers", "box"],
+    ["services", "Services", "gears"],
   ],
   more: [
     ["logs", "Logs", "scroll"],
@@ -503,7 +505,7 @@ const NAV = {
   ],
 };
 // Sections that work on the selected connection show the connection list.
-const WITH_LIST = new Set(["connections", "files", "containers", "network", "security"]);
+const WITH_LIST = new Set(["connections", "files", "containers", "services", "network", "security"]);
 
 function buildNav() {
   for (const [where, items] of [["#nav-main", NAV.main], ["#nav-more", NAV.more]]) {
@@ -1778,6 +1780,110 @@ listen("transfer-progress", (ev) => {
     if (p.type === "leave" && f) f.dropTarget.classList.remove("drop");
   });
 })();
+
+// ---------- services ----------
+
+sections.services = {
+  filter: "on", // "on": running and failed; "failed"; "all"
+  show() {
+    const v = view("services");
+    const c = conn(state.selected);
+    if (!c) return needConnection(v, "services");
+    const name = c.name;
+    const here = () => state.section === "services" && state.selected === name;
+    head([icon("gears", "lg"), "Services", h("span", { class: "faint", style: "font-weight:400" }, "· " + name)],
+      [h("button", { class: "ghost", onclick: () => load() }, icon("refresh"), "Refresh")]);
+    const table = h("div", { style: "overflow-x:auto" }, h("div", { class: "empty" }, "Loading services…"));
+    const query = h("input", { type: "search", placeholder: "Filter by name…", "aria-label": "Filter services", oninput: () => render() });
+    const chips = h("div", { class: "seg" });
+    fill(v, h("div", { class: "page" }, h("div", { class: "row", style: "margin-bottom:12px" }, chips, h("span", { class: "spacer" }), query), h("div", { class: "card" }, table)));
+    let list = null;
+    const busy = new Set();
+    const isOn = (s) => s.active !== "inactive" && s.active !== "failed";
+    const render = () => {
+      if (!list) return;
+      const failed = list.filter((s) => s.active === "failed").length;
+      fill(chips, [["on", `Running and failed (${list.filter((s) => s.active !== "inactive").length})`], ["failed", `Failed (${failed})`], ["all", `All (${list.length})`]]
+        .map(([key, label]) => h("button", { class: key === this.filter ? "on" : "", onclick: () => { this.filter = key; render(); } }, label)));
+      const q = query.value.trim().toLowerCase();
+      const shown = list.filter((s) => (this.filter === "all" || s.active === "failed" || (this.filter === "on" && isOn(s))) && `${s.unit} ${s.description}`.toLowerCase().includes(q));
+      if (!shown.length) return fill(table, h("div", { class: "empty" }, this.filter === "failed" && !q ? "No service has failed." : "No service matches."));
+      fill(table, h("table", {}, h("thead", {}, h("tr", {}, ["Service", "State", "At boot", "Memory", ""].map((x) => h("th", {}, x)))), h("tbody", {}, shown.map((s) => {
+        const short = s.unit.replace(/\.service$/, "");
+        const b = (label, action) => h("button", { class: "small", disabled: busy.has(s.unit), onclick: () => act(s, action) }, label);
+        return h("tr", { "data-unit": s.unit },
+          h("td", {}, h("b", {}, short), s.description ? h("div", { class: "faint" }, s.description) : null),
+          h("td", {}, h("span", { class: "pill " + (s.active === "failed" ? "bad" : s.active === "active" ? "ok" : s.active === "inactive" ? "plain" : "warn") }, s.sub || s.active)),
+          h("td", { class: "muted" }, s.boot || "—"),
+          h("td", { class: "muted", style: "white-space:nowrap" }, s.memory_bytes === null ? "—" : bytes(s.memory_bytes)),
+          h("td", { class: "num" }, h("div", { class: "row nowrap", style: "justify-content:flex-end" },
+            isOn(s) ? b("Stop", "stop") : b("Start", "start"),
+            isOn(s) ? b("Restart", "restart") : null,
+            s.boot === "enabled" ? b("Disable", "disable") : s.boot === "disabled" ? b("Enable", "enable") : null,
+            h("button", { class: "small", onclick: () => followLog(name, s.unit) }, "Logs"))));
+      }))));
+    };
+    const load = async () => {
+      try { list = await call("services_list", { name }); } catch (e) {
+        if (here()) { list = null; fill(chips); fill(table, h("div", { class: "alert bad" }, e.message), h("button", { onclick: load }, "Retry")); }
+        return;
+      }
+      if (here()) render();
+    };
+    const act = async (s, action) => {
+      const args = { name, unit: s.unit, action, sure: false, password: null };
+      if (action === "stop" || action === "disable") {
+        const text = action === "stop" ? `Stop ${s.unit} on ${name}?` : `Not start ${s.unit} on ${name} at boot any more?`;
+        if (!(await dialog.ask(text, { title: "Services", kind: "warning" }))) return;
+      }
+      busy.add(s.unit); render();
+      status(`${action} ${s.unit}…`);
+      try {
+        for (;;) {
+          const r = await call("service_act", args);
+          if (r.warning) {
+            if (!(await dialog.ask(`${r.warning}\n\n${action} ${s.unit} on ${name} anyway?`, { title: "You may lock yourself out", kind: "warning" }))) break;
+            args.sure = true;
+          } else if (r.outcome === "done") {
+            toast(`${name}: ${action} ${s.unit}: done`, "ok");
+            break;
+          } else {
+            args.password = await askText({ title: `sudo on ${name}`, secret: true, label: r.outcome === "wrong" ? "That was not the right password. Try again:" : `Changing services needs sudo, which asks for the password of ${c.user}:`, hint: "Used for this once; not saved." });
+            if (args.password === null) break;
+          }
+        }
+      } catch (e) { toast(e.message, "bad"); }
+      args.password = null;
+      busy.delete(s.unit);
+      status("");
+      if (here()) { render(); await load(); }
+    };
+    load();
+  },
+};
+
+/** A service's log, live until the dialog is closed. */
+let followedLogs = 0;
+async function followLog(name, unit) {
+  const id = ++followedLogs;
+  const MAX = 400000; // characters kept
+  const out = h("pre", { class: "out" }, "");
+  let open = true;
+  modal({ title: `Logs · ${unit}`, wide: true, body: h("div", {}, out, h("div", { class: "hint", style: "margin-top:6px" }, "New lines appear as they are written.")),
+    buttons: [{ label: "Close", class: "primary" }], onClose: () => { open = false; call("service_logs_stop", { id }).catch(() => {}); } });
+  const onText = new T.core.Channel();
+  onText.onmessage = (text) => {
+    if (!open) return;
+    // Stay at the end, unless the user scrolled up to read.
+    const end = out.scrollHeight - out.scrollTop - out.clientHeight < 30;
+    out.append(text);
+    if (out.textContent.length > MAX) out.textContent = out.textContent.slice(-MAX / 2);
+    if (end) out.scrollTop = out.scrollHeight;
+  };
+  try { await call("service_logs", { name, unit, id, onText }); } catch (e) { out.append(e.message); }
+  // Closed while it was still connecting.
+  if (!open) call("service_logs_stop", { id }).catch(() => {});
+}
 
 // ---------- containers ----------
 
