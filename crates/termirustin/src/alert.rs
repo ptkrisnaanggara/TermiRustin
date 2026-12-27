@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use termirustin_core::alerts::{self, Alerts, Event};
+use termirustin_core::metrics;
 use termirustin_core::notify::{self, Channel};
 use termirustin_core::{Prompter, Store, forward};
 
@@ -27,8 +28,9 @@ pub enum AlertCmd {
     Off { name: String },
     #[command(alias = "ls")]
     List,
-    /// Keep checking, and print what gets too full and what recovers. Never
-    /// prompts: log in once before. Run it as a service.
+    /// Keep checking, and print what gets too full and what recovers. Also
+    /// keeps the numbers for `termirustin metrics`. Never prompts: log in once
+    /// before. Run it as a service.
     Watch {
         /// Without names: every connection with alerts.
         names: Vec<String>,
@@ -147,7 +149,9 @@ pub async fn command(store: &mut Store, action: AlertCmd) -> Result<()> {
                     let name = c.name.clone();
                     let connect = forward::connector(c, crate::options(), None);
                     let every = Duration::from_secs(every);
-                    alerts::watch(&name, &limits, connect, every, |e| say(e, exec.clone())).await;
+                    let keep = metrics::Store::default_location().ok();
+                    let tell = |e| say(e, exec.clone());
+                    alerts::watch(&name, &limits, connect, every, keep, tell).await;
                 });
             }
             while jobs.join_next().await.is_some() {}

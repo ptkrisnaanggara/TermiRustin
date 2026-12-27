@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod docker;
 pub mod forward;
 pub mod keys;
+pub mod metrics;
 pub mod monitor;
 pub mod netcheck;
 pub mod notify;

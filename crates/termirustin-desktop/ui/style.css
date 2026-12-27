@@ -306,6 +306,15 @@ kbd { font: 11px var(--mono); color: var(--text-3); background: var(--chip); bor
 .chart { height: 108px; background: var(--well); border-radius: 10px; position: relative; overflow: hidden; }
 .chart svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .chart .lbl { position: absolute; left: 8px; font: 10px var(--mono); color: var(--text-3); }
+.chart .cross { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--text-2); pointer-events: none; }
+.past { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.past .chart-head { min-height: 26px; align-items: center; }
+.past .chart-head select { min-width: 0; max-width: 130px; padding-top: 2px; padding-bottom: 2px; }
+.past .lbl { background: var(--well); padding-right: 4px; }
+.past .span { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--text-3); }
+.past-table { margin-top: 10px; }
+.past-table summary { cursor: pointer; color: var(--text-2); font-size: 12px; }
+.past-table .scroll { max-height: 260px; overflow: auto; margin-top: 6px; }
 .bar { height: 6px; background: var(--chip); border-radius: 3px; overflow: hidden; }
 .bar > i { display: block; height: 100%; background: var(--primary); border-radius: 3px; transition: width .4s var(--ease); }
 .bar.warn > i { background: var(--orange); }

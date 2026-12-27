@@ -12,6 +12,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use termirustin_core::alerts::{self, Event};
 use termirustin_core::forward::{self, Connector};
+use termirustin_core::metrics;
 use termirustin_core::notify::{self, Channel};
 use termirustin_core::{Connection, Store};
 
@@ -82,7 +83,8 @@ async fn watch(app: AppHandle, conn: Connection) {
         })
     };
     loop {
-        alerts::watch(&name, &limits, connect.clone(), EVERY, |e| {
+        let keep = metrics::Store::default_location().ok();
+        alerts::watch(&name, &limits, connect.clone(), EVERY, keep, |e| {
             tell(&app, e);
             std::future::ready(())
         })

@@ -17,6 +17,7 @@ on macOS, `%APPDATA%\termirustin\termirustin` on Windows; or `$TERMIRUSTIN_HOME`
 - Agent Bridge approvals and its activity log;
 - session recordings (encrypted when a recording vault is set up);
 - network-check results (kept for 7 days);
+- CPU, memory and disk use of servers with alerts (kept for 7 days, deleted with the connection);
 - which workspace tabs were open last, to reopen them;
 - where alerts are sent (`notify.toml`): the Telegram chat, and whether a webhook is used.
 

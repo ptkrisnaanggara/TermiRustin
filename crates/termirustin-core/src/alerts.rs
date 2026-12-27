@@ -7,6 +7,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::forward::Connector;
+use crate::metrics::{self, Point};
 use crate::monitor::{self, Metrics};
 
 /// Percentages from which to warn; None: not watched.
@@ -121,13 +122,64 @@ pub struct Event {
 /// short network problem, is no news about the server.
 const UNREACHABLE: u32 = 2;
 
-/// Check a server again and again, and `tell` what changes. Ends only when
-/// the login is refused: asking again would only repeat that.
+/// Adds to the stored history of a server, about once a minute.
+struct Keeper {
+    /// None: there is nowhere to write to.
+    store: Option<metrics::Store>,
+    /// What the next point is measured from.
+    last: Option<(monitor::Snapshot, chrono::DateTime<chrono::Utc>)>,
+    complained: bool,
+}
+
+impl Keeper {
+    fn new(store: Option<metrics::Store>) -> Self {
+        Self {
+            store,
+            last: None,
+            complained: false,
+        }
+    }
+
+    /// `every`: the time between checks.
+    fn add(
+        &mut self,
+        server: &str,
+        snap: &monitor::Snapshot,
+        now: chrono::DateTime<chrono::Utc>,
+        every: Duration,
+    ) {
+        let Some(store) = &self.store else { return };
+        if let Some((prev, at)) = &self.last {
+            // Negative when the clock was set back: start again.
+            let since = (now - *at).to_std().unwrap_or(Duration::MAX);
+            if since < metrics::SPACING {
+                return;
+            }
+            // After a longer pause (this computer slept) the average since
+            // then says nothing about now.
+            if since < every * 2 + metrics::SPACING * 2 {
+                let m = Metrics::between(Some(prev), snap, since.as_secs_f64());
+                let done = store.append(server, &Point::new(now.timestamp(), &m));
+                if let Err(e) = done
+                    && !std::mem::replace(&mut self.complained, true)
+                {
+                    eprintln!("the history of {server} cannot be kept: {e:#}");
+                }
+            }
+        }
+        self.last = Some((snap.clone(), now));
+    }
+}
+
+/// Check a server again and again, `tell` what changes, and add to its
+/// history in `keep`. Ends only when the login is refused: asking again would
+/// only repeat that.
 pub async fn watch<F, Fut>(
     server: &str,
     limits: &Alerts,
     connect: Connector,
     every: Duration,
+    keep: Option<metrics::Store>,
     tell: F,
 ) where
     F: Fn(Event) -> Fut,
@@ -140,6 +192,10 @@ pub async fn watch<F, Fut>(
             raised,
         })
     };
+    if let Some(store) = &keep {
+        store.clean();
+    }
+    let mut keeper = Keeper::new(keep);
     let mut state = Watch::default();
     let mut last: Option<(monitor::Snapshot, Instant)> = None;
     let mut failures = 0;
@@ -155,6 +211,7 @@ pub async fn watch<F, Fut>(
                 if std::mem::take(&mut failures) >= UNREACHABLE {
                     say("is reachable again".into(), false).await;
                 }
+                keeper.add(server, &snap, chrono::Utc::now(), every);
                 let now = Instant::now();
                 // The first sample only has the average since boot.
                 if let Some((prev, at)) = &last {
@@ -167,6 +224,7 @@ pub async fn watch<F, Fut>(
                 last = Some((snap, now));
             }
             Err(e) => {
+                keeper.last = None;
                 failures += 1;
                 let refused = crate::ssh::refused(&e);
                 if failures == UNREACHABLE || (refused && failures < UNREACHABLE) {
@@ -218,5 +276,39 @@ mod tests {
             ["CPU is back to 10%", "Disk /data is back to 50%"]
         );
         assert!(run(95.0, 50.0).is_empty(), "a short peak");
+    }
+
+    #[test]
+    fn keeps_a_point_a_minute() {
+        let dir = std::env::temp_dir().join(format!("termirustin-keeper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = metrics::Store::at(&dir);
+        let mut k = Keeper::new(Some(store.clone()));
+        let start = chrono::Utc::now() - chrono::Duration::hours(2);
+        // 100 ticks a second, all busy in the second half of each minute.
+        let mut add = |secs: i64| {
+            let snap = monitor::Snapshot {
+                cpu: monitor::CpuTimes {
+                    busy: (secs / 60 * 30 + (secs % 60 - 30).max(0)) as u64 * 100,
+                    total: secs as u64 * 100,
+                },
+                ..Default::default()
+            };
+            let every = Duration::from_secs(10);
+            k.add("web", &snap, start + chrono::Duration::seconds(secs), every);
+        };
+        for secs in (60..=180).step_by(10) {
+            add(secs);
+        }
+        add(6000); // slept: only a new start
+        add(6060);
+        let got: Vec<_> = store
+            .load("web")
+            .unwrap()
+            .iter()
+            .map(|p| (p.t - start.timestamp(), p.cpu))
+            .collect();
+        assert_eq!(got, [(120, 50.0), (180, 50.0), (6060, 50.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

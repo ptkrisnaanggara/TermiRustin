@@ -100,6 +100,7 @@ fn main() {
             tools::connected,
             tools::disconnect,
             tools::monitor_sample,
+            tools::metrics_history,
             tools::quota_status,
             tools::remote_list,
             tools::local_list,

@@ -4,6 +4,7 @@ use termirustin_core::agent_link;
 mod alert;
 mod bridge;
 mod many;
+mod metrics;
 mod monitor_ui;
 mod prompt;
 mod service;
@@ -182,6 +183,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// CPU, memory and disk use of the last hour, day or week, as seen by
+    /// `alert watch` and the desktop app. Does not connect to the server.
+    Metrics(metrics::MetricsArgs),
     /// Read-only SSH security audit of the server's auth log.
     Audit {
         target: String,
@@ -712,6 +716,7 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 eprintln!("The saved password could not be deleted: {e:#}");
             }
+            metrics::forget(&name);
             println!("Removed {name}.");
             Ok(())
         }
@@ -917,6 +922,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+
+        Cmd::Metrics(args) => metrics::command(&store, args),
 
         Cmd::Service { target, action } => {
             let conn = store.resolve(&target)?;

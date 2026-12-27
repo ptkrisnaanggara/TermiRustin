@@ -264,7 +264,10 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Action {
             let name = name.clone();
             if code == KeyCode::Char('y') {
                 app.status = match app.edit_store(|s| s.remove(&name).map(|_| ())) {
-                    Ok(()) => format!("Deleted {name}."),
+                    Ok(()) => {
+                        crate::metrics::forget(&name);
+                        format!("Deleted {name}.")
+                    }
                     Err(e) => format!("Could not save: {e:#}"),
                 };
             } else {

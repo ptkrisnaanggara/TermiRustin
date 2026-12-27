@@ -34,6 +34,7 @@ dan open source.
 | Port forwarding | `tunnel open NAMA -L 8080:localhost:80`, `tunnel add/list/remove` | `-L`, `-R`, dan `-D` (SOCKS5) seperti `ssh`. Aturan bisa disimpan per koneksi; tersambung lagi sendiri bila koneksi putus. Lihat [Port forwarding](#port-forwarding) |
 | Jump host | `add ... -J bastion` | ProxyJump bertingkat lewat `direct-tcpip` |
 | Monitoring | `monitor NAMA [--json]` | CPU, memori, swap, disk, load, uptime, RX/TX per detik + grafik. Di dalam container (cgroup v2), CPU dan memori memakai batas container itu sendiri |
+| Riwayat metrik | `metrics NAMA [--range 1h\|24h\|7d] [--json]` | CPU, memori, dan disk 7 hari terakhir, dicatat oleh pemeriksaan peringatan. Lihat [Riwayat metrik](#riwayat-metrik) |
 | Peringatan | `alert set NAMA --cpu 90 --memory 90 --disk 85`, `alert watch`, `alert notify` | Memberi tahu saat CPU, memori, atau disk terlalu penuh, dan saat pulih; bisa juga ke Telegram atau webhook. Lihat [Peringatan server](#peringatan-server) |
 | Audit keamanan | `audit NAMA` | Membaca log auth SSH (read-only); menandai IP brute-force dan **login berhasil setelah banyak gagal** |
 | Docker | `docker NAMA ps/stats/logs/start/stop/restart`, `docker NAMA compose ls/start/stop/restart` | Nama divalidasi, tidak bisa disisipi perintah shell |
@@ -122,6 +123,8 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
 - **Peringatan di latar belakang**: selama aplikasi terbuka (juga saat jendelanya diperkecil), setiap server yang
   punya batas diperiksa tiap menit. Hasilnya muncul di jendela, sebagai notifikasi sistem bila jendela tidak
   aktif, dan di Telegram atau webhook bila diatur di **Settings → Alerts**. Menutup jendela menghentikannya.
+- **History** di halaman koneksi: grafik CPU, memori, dan tiap disk untuk 1 jam, 24 jam, atau 7 hari terakhir,
+  lengkap dengan garis batas peringatan. Bisa dilihat tanpa terhubung. Lihat [Riwayat metrik](#riwayat-metrik).
 - **Tunnels** di halaman koneksi: tambah, nyalakan, dan matikan port forwarding (Local, Remote, SOCKS5)
   beserta statusnya. Disconnect juga menghentikan tunnel.
 - **Terminal bertab** (xterm.js): warna, `vim`/`htop`, scrollback 10.000 baris. Toolbar dan pintasan
@@ -231,6 +234,18 @@ termirustin alert notify off telegram         # berhenti dan hapus token-nya
 Token bot dan alamat webhook disimpan di penyimpanan password sistem. Untuk service di komputer tanpa
 penyimpanan itu, pakai variabel `TERMIRUSTIN_TELEGRAM_TOKEN` dan `TERMIRUSTIN_TELEGRAM_CHAT`, atau
 `TERMIRUSTIN_WEBHOOK_URL`. Kalau `alert watch` dan aplikasi desktop berjalan bersamaan, pesannya datang dua kali.
+
+## Riwayat metrik
+
+```bash
+termirustin metrics web                # 24 jam terakhir, per jam
+termirustin metrics web --range 7d     # atau 1h
+termirustin metrics web --json
+```
+
+Pemeriksaan peringatan juga mencatat CPU, memori, dan disk, paling sering satu titik per menit, dan
+menyimpannya 7 hari di komputer ini. Jadi yang tercatat hanya server yang punya batas (`alert set`), dan
+hanya selama `alert watch` atau aplikasi desktop berjalan. Menghapus koneksi juga menghapus riwayatnya.
 
 ## Pengecekan jaringan terjadwal
 

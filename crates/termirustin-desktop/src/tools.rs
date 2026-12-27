@@ -13,8 +13,8 @@ use termirustin_core::alerts::Alerts;
 use termirustin_core::forward::{self, Forward, Tunnel};
 use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::{
-    Connection, agents, ai, audit, authlog, crypto, docker, keys, monitor, netcheck, paths,
-    recording, secrets, services, sftp, sshconfig, sync, traffic,
+    Connection, agents, ai, audit, authlog, crypto, docker, keys, metrics, monitor, netcheck,
+    paths, recording, secrets, services, sftp, sshconfig, sync, traffic,
 };
 
 use crate::term::{AppState, R, err, find, load_store, session};
@@ -107,6 +107,7 @@ pub async fn save_connection(
         // The rest is kept under the connection's name.
         let _ = History::rename(&old, &name);
         let _ = netcheck::Store::default_location().and_then(|s| s.rename(&old, &name));
+        let _ = metrics::Store::default_location().and_then(|s| s.rename(&old, &name));
         crate::term::renamed(&state, &old, &name).await;
     }
     Ok(())
@@ -193,7 +194,10 @@ pub fn delete_connection(app: AppHandle, name: String) -> R<()> {
         .remove(&name)
         .ok_or_else(|| format!("no saved connection named '{name}'"))?;
     store.save().map_err(err)?;
-    stop_tunnels(&app.state::<AppState>(), &name);
+    let state = app.state::<AppState>();
+    stop_tunnels(&state, &name);
+    state.alerts_changed.notify_one();
+    let _ = metrics::Store::default_location().and_then(|s| s.forget(&name));
     forget_password(&app, old);
     Ok(())
 }
@@ -570,6 +574,33 @@ pub async fn monitor_sample(app: AppHandle, name: String) -> R<MonitorView> {
     }
     state.monitor_prev.lock().unwrap().insert(name, (snap, now));
     Ok(MonitorView { metrics, alerts })
+}
+
+#[derive(Serialize)]
+pub struct MetricsView {
+    #[serde(flatten)]
+    series: metrics::Series,
+    /// This app is adding to it.
+    recording: bool,
+}
+
+/// CPU, memory and disk use of the last hour, day or week.
+#[tauri::command(async)]
+pub fn metrics_history(name: String, range: metrics::Range) -> R<MetricsView> {
+    let recording = find(&name)?.alerts.is_some() && crate::background::enabled();
+    let points = metrics::Store::default_location()
+        .and_then(|s| s.load(&name))
+        .map_err(err)?;
+    let step = match range {
+        metrics::Range::Hour => 60,
+        metrics::Range::Day => 600,
+        metrics::Range::Week => 3600,
+    };
+    let now = chrono::Utc::now().timestamp();
+    Ok(MetricsView {
+        series: metrics::series(&points, now, range, step),
+        recording,
+    })
 }
 
 #[tauri::command]

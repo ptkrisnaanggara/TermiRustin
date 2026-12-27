@@ -567,6 +567,8 @@ const detail = {
   hist: { cpu: [], rx: [], tx: [] },
   name: null,
   quota: null,
+  range: "24h",
+  mount: null,
   els: {},
 
   show() {
@@ -581,6 +583,7 @@ const detail = {
     clearInterval(this.timer); this.timer = null;
     clearInterval(this.quotaTimer); this.quotaTimer = null;
     clearTimeout(this.tunnelTimer); this.tunnelTimer = null;
+    clearTimeout(this.pastTimer); this.pastTimer = null;
   },
   start() {
     if (!this.timer) { this.tick(); this.timer = setInterval(() => this.tick(), 2000); }
@@ -619,6 +622,7 @@ const detail = {
         tile("Logs", "scroll", () => go("logs"))));
 
     this.els.monitor = h("div", { class: "card" });
+    this.els.past = h("div", { class: "card" });
     this.els.specs = h("div", { class: "card" });
     this.els.tasks = h("div", { class: "card" });
     this.els.tunnels = h("div", { class: "card" });
@@ -650,12 +654,13 @@ const detail = {
         h("span", { class: "spacer" }),
         h("button", { class: "danger", onclick: () => deleteConnection(c) }, icon("trash"), "Delete")));
 
-    fill(v, h("div", { class: "page narrow" }, heroCard, this.els.monitor, this.els.specs, this.els.tunnels, this.els.tasks, settings));
+    fill(v, h("div", { class: "page narrow" }, heroCard, this.els.monitor, this.els.past, this.els.specs, this.els.tunnels, this.els.tasks, settings));
     this.renderMonitor();
     this.renderSpecs();
     this.renderTasks();
     this.loadTunnels();
     if (live) this.start(); else this.stop();
+    this.loadPast();
   },
 
   flagRow(c, label, key, hint) {
@@ -780,6 +785,67 @@ const detail = {
         h("div", { class: "inline-bar", style: "flex:1; margin-left:20px" }, h("div", { class: barCls(this.quota.percent) }, h("i", { style: `width:${Math.min(100, this.quota.percent)}%` })),
           h("span", { class: "mono" }, `${(this.quota.used_bytes / 1e9).toFixed(1)} / ${(this.quota.limit_bytes / 1e9).toFixed(0)} GB`), h("b", { class: "mono" }, this.quota.percent.toFixed(0) + "%"))) : null,
       m.in_container ? h("div", { class: "hint", style: "margin-top:8px" }, "Figures are for the container this shell runs in (cgroup limits).") : null);
+  },
+
+  /** The stored CPU, memory and disk use; needs no connection. */
+  async loadPast() {
+    clearTimeout(this.pastTimer);
+    const el = this.els.past, name = this.name, range = this.range;
+    let data = null, error = null;
+    try { data = await call("metrics_history", { name, range }); } catch (e) { error = e.message; }
+    // Another server, range or section was opened in the meantime.
+    if (el !== this.els.past || range !== this.range || state.section !== "connections") return;
+    this.renderPast(el, conn(name), data, error);
+    clearTimeout(this.pastTimer);
+    // Not while a value is being read off, or a disk picked.
+    const refresh = () => {
+      if (el.querySelector(".chart:hover, .chart:focus, select:focus")) this.pastTimer = setTimeout(refresh, 5000);
+      else this.loadPast();
+    };
+    this.pastTimer = setTimeout(refresh, 60000);
+  },
+
+  renderPast(el, c, data, error) {
+    if (!c) return;
+    const ranges = h("div", { class: "seg", role: "group", "aria-label": "Period" }, ["1h", "24h", "7d"].map((r) =>
+      h("button", { class: r === this.range ? "on" : "", "aria-pressed": String(r === this.range), onclick: () => { this.range = r; this.loadPast(); } }, r)));
+    const top = h("div", { class: "card-head" }, icon("history"), h("h2", {}, "History"), h("span", { class: "spacer" }), ranges);
+    if (error) return fill(el, top, h("div", { class: "alert bad" }, error));
+    const why = data.recording ? null
+      : c.alerts ? "This app is not recording: checking servers in the background is off in Settings."
+      : "Only servers with alerts are recorded, once a minute while this app is open.";
+    const fix = !why ? null : c.alerts ? h("button", { class: "small", onclick: () => go("settings") }, "Open Settings")
+      : h("button", { class: "small", onclick: () => editAlerts(c) }, "Set alerts");
+    if (!data.total) {
+      return fill(el, top, h("div", { class: "empty" }, why || "Nothing recorded in this period yet. A point is added every minute while this app is open.",
+        fix ? h("div", { style: "margin-top:10px" }, fix) : null));
+    }
+    // The fullest disk, unless another one was picked.
+    const mounts = Object.keys(data.total.disks).sort((a, b) => data.total.disks[b].peak - data.total.disks[a].peak);
+    const mount = mounts.includes(this.mount) ? this.mount : mounts[0];
+    const limits = c.alerts || {};
+    const parts = [
+      { title: "CPU", color: "--primary", limit: limits.cpu, get: (b) => b.cpu },
+      { title: "Memory", color: "--teal", limit: limits.memory, get: (b) => b.mem },
+      mount !== undefined && { title: "Disk", color: "--cyan", limit: limits.disk, get: (b) => b.disks[mount],
+        extra: mounts.length > 1
+          ? h("select", { "aria-label": "Disk", onchange: (e) => { this.mount = e.target.value; this.renderPast(el, conn(c.name), data, null); } }, mounts.map((m) => h("option", { value: m, selected: m === mount }, m)))
+          : h("span", { class: "faint" }, mount) },
+    ].filter(Boolean);
+    const when = (t) => new Date(t * 1000).toLocaleString([], this.range === "1h" ? { timeStyle: "short" } : { weekday: "short", hour: "2-digit", minute: "2-digit" });
+    const both = (s) => (s ? `avg ${s.avg.toFixed(0)}% · peak ${s.peak.toFixed(0)}%` : "—");
+    const charts = parts.map((p) => pastChart(data, p, when, both, (i) => charts.forEach((x) => x.point(i))));
+    const table = h("details", { class: "past-table", open: this.pastOpen, ontoggle: (e) => { this.pastOpen = e.target.open; } },
+      h("summary", {}, "Show as a table"),
+      h("div", { class: "scroll" }, h("table", {},
+        h("thead", {}, h("tr", {}, ["From", ...parts.map((p) => p.title)].map((x) => h("th", {}, x)))),
+        h("tbody", {}, data.buckets.slice().reverse().map((b) => h("tr", {}, h("td", { class: "faint" }, when(b.t)), parts.map((p) => h("td", {}, both(p.get(b))))))))));
+    const scroll = (el.querySelector(".past-table .scroll") || {}).scrollTop || 0;
+    fill(el, top, h("div", { class: "charts past", style: "margin-top:0" }, charts.map((x) => x.el)),
+      h("div", { class: "hint", style: "margin-top:8px" }, "Line: average. Shaded: up to the highest value. Dashed: your alert limit. Gaps: not checked."),
+      why ? h("div", { class: "row", style: "margin-top:8px" }, h("span", { class: "hint", style: "flex:1" }, why), fix) : null,
+      table);
+    table.querySelector(".scroll").scrollTop = scroll;
   },
 
   renderSpecs() {
@@ -916,6 +982,68 @@ function mirrorChart(down, up, c1, c2) {
     <path d="${a.area}" fill="${c1}" fill-opacity=".16"/><path d="${a.line}" fill="none" stroke="${c1}" stroke-width="1.8" vector-effect="non-scaling-stroke"/>
     <path d="${b.area}" fill="${c2}" fill-opacity=".14"/><path d="${b.line}" fill="none" stroke="${c2}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>`;
 }
+/**
+ * One stored percentage over time. `onPoint(i)` is called with the bucket
+ * under the pointer, or null, so that all charts show the same moment.
+ */
+function pastChart(data, part, when, both, onPoint) {
+  const { since, until, buckets, step } = data;
+  const x = (b) => Math.max(0, Math.min(100, ((b.t + step / 2 - since) / (until - since)) * 100));
+  const y = (v) => 96 - Math.max(0, Math.min(100, v)) * 0.92;
+  // Checks can be further apart than a bucket is long; only a clearly longer
+  // pause than usual is a gap.
+  const pauses = buckets.slice(1).map((b, i) => b.t - buckets[i].t).sort((a, b) => a - b);
+  const gap = Math.max(step, pauses[Math.floor(pauses.length / 2)] || 0) * 2.5;
+  const runs = [];
+  let before = null;
+  for (const b of buckets) {
+    const s = part.get(b);
+    if (!s) { before = null; continue; }
+    if (!before || b.t - before.t > gap) runs.push([]);
+    runs[runs.length - 1].push([x(b), s]);
+    before = b;
+  }
+  const color = getComputedStyle(document.documentElement).getPropertyValue(part.color).trim();
+  const at = (px, v) => `${px.toFixed(2)},${y(v).toFixed(2)}`;
+  let svg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">`;
+  for (const v of [0, 50, 100]) svg += `<line x1="0" x2="100" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" stroke-opacity=".1" vector-effect="non-scaling-stroke"/>`;
+  if (part.limit) svg += `<line class="limit" x1="0" x2="100" y1="${y(part.limit)}" y2="${y(part.limit)}" stroke="currentColor" stroke-opacity=".55" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>`;
+  for (const r of runs) {
+    // A point on its own is drawn as a dot.
+    const line = r.length > 1 ? "M" + r.map(([px, s]) => at(px, s.avg)).join("L") : `M${at(r[0][0], r[0][1].avg)}h.01`;
+    const band = "M" + [...r.map(([px, s]) => at(px, s.peak)), ...r.slice().reverse().map(([px, s]) => at(px, s.avg))].join("L") + "Z";
+    svg += `<path d="${band}" fill="${color}" fill-opacity=".2"/><path class="line" d="${line}" fill="none" stroke="${color}" stroke-width="${r.length > 1 ? 2 : 5}" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`;
+  }
+  svg += "</svg>";
+  const rest = both(part.get(data.total));
+  const readout = h("span", { class: "r" }, rest);
+  const cross = h("i", { class: "cross", hidden: true });
+  const plot = h("div", { class: "chart", tabindex: 0, role: "img", "aria-label": `${part.title}: ${rest}`,
+    html: svg + '<span class="lbl" style="top:6px">100%</span><span class="lbl" style="bottom:4px">0%</span>' });
+  plot.append(cross);
+  let shown = null;
+  const nearest = (px) => buckets.reduce((best, b, i) => (Math.abs(x(b) - px) < Math.abs(x(buckets[best]) - px) ? i : best), 0);
+  plot.addEventListener("pointermove", (e) => { const r = plot.getBoundingClientRect(); onPoint(nearest(((e.clientX - r.left) / r.width) * 100)); });
+  plot.addEventListener("pointerleave", () => onPoint(null));
+  plot.addEventListener("focus", () => { if (plot.matches(":focus-visible")) onPoint(buckets.length - 1); });
+  plot.addEventListener("blur", () => onPoint(null));
+  plot.addEventListener("keydown", (e) => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!move) return;
+    e.preventDefault();
+    onPoint(shown === null ? buckets.length - 1 : Math.max(0, Math.min(buckets.length - 1, shown + move)));
+  });
+  return {
+    el: h("div", {}, h("div", { class: "chart-head" }, h("b", {}, part.title), part.extra || null, readout), plot,
+      h("div", { class: "span" }, h("span", {}, when(since)), h("span", {}, "now"))),
+    point(i) {
+      shown = i;
+      cross.hidden = i === null;
+      if (i !== null) cross.style.left = x(buckets[i]) + "%";
+      readout.textContent = i === null ? rest : `${when(buckets[i].t)} · ${both(part.get(buckets[i]))}`;
+    },
+  };
+}
 function barCls(p) { return p >= 90 ? "bar bad" : p >= 75 ? "bar warn" : "bar"; }
 const fmtN = (v, unit, d = 1) => (v === null || v === undefined ? "—" : `${v.toFixed(d)} ${unit}`);
 
@@ -932,7 +1060,7 @@ function editAlerts(c) {
     title: `Alerts for ${c.name}`,
     body: h("div", { class: "form" },
       ALERT_PARTS.map(([k, label]) => [h("label", {}, label), h("div", { class: "row nowrap" }, fields[k], h("span", { class: "hint" }, "% or more"))]),
-      h("div", { class: "hint full" }, "Leave a field empty to not watch it. The server is checked every minute while this app is open; Settings has more on how you are told. It needs a login that asks nothing: a key, a saved password, or a connection you have open.")),
+      h("div", { class: "hint full" }, "Leave a field empty to not watch it. The server is checked every minute while this app is open, and its history is kept for 7 days; Settings has more on how you are told. It needs a login that asks nothing: a key, a saved password, or a connection you have open.")),
     buttons: [
       { label: "Cancel" },
       c.alerts ? { label: "Turn off", action: () => save(null) } : null,
