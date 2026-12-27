@@ -1,26 +1,35 @@
 Rilis TermiRustin: aplikasi desktop (Tauri) dan CLI/TUI `termirustin` untuk Linux, macOS, dan Windows.
 
-## Yang baru di v0.3.1
+## Yang baru di v0.4.0
 
-Fitur baru v0.3.0 yang tadinya hanya bisa diatur lewat CLI sekarang ada di aplikasi desktop. Dari versi
-sebelum v0.3.0, baca juga [catatan v0.3.0](https://github.com/ptkrisnaanggara/TermiRustin/releases/tag/v0.3.0).
+**Peringatan di latar belakang, Telegram, dan webhook**
 
-**Aplikasi desktop**
+- Selama aplikasi desktop terbuka, setiap server yang punya batas peringatan diperiksa tiap menit, tidak hanya
+  yang monitornya tampil. Bila jendelanya tidak aktif, peringatan muncul sebagai notifikasi sistem.
+- Peringatan bisa dikirim ke Telegram, Slack, Discord, atau webhook lain: **Settings → Alerts**, atau
+  `termirustin alert notify`. Token dan alamatnya disimpan di penyimpanan password sistem.
+- Server yang tidak terjangkau dilaporkan setelah dua pemeriksaan gagal berturut-turut.
 
-- **Tunnels** di halaman koneksi: tambah, nyalakan, matikan, dan hapus port forwarding (Local, Remote,
-  SOCKS5), lengkap dengan status dan pesan errornya.
-- **Tingkat akses agen AI** per koneksi: semua perintah, tanya dulu bila tampak merusak, atau tanpa perintah.
-- **Simpan password** di penyimpanan password sistem, mati secara default. Mematikannya menghapus password.
-- **Peringatan** CPU, memori, dan disk, selama monitor server itu tampil. Untuk memantau terus, jalankan
-  `termirustin alert watch`.
-- Monitor menampilkan semua disk, bukan hanya `/`.
+**Layanan systemd**
+
+- Halaman **Services** dan `termirustin service`: daftar layanan, start, stop, restart, nyala saat boot, dan log
+  yang bisa diikuti langsung. Password `sudo` ditanyakan bila perlu dan tidak disimpan. Menghentikan SSH atau
+  jaringan server ditanyakan dulu.
+
+**Riwayat metrik**
+
+- Kartu **History** di halaman koneksi dan `termirustin metrics`: CPU, memori, dan disk untuk 1 jam, 24 jam, atau
+  7 hari terakhir. Yang dicatat hanya server yang punya batas peringatan, selama aplikasi desktop atau
+  `alert watch` berjalan. Datanya tetap di komputer Anda.
+
+**Perbaikan**
+
+- Desktop: Network Monitor menampilkan hasil terlama sebagai hasil terakhir, dan grafiknya berjalan mundur.
 
 **Perubahan perilaku**
 
-- Disconnect, menghapus koneksi, atau mengganti alamatnya juga menghentikan tunnel koneksi itu yang
-  dinyalakan dari aplikasi desktop.
-
-CLI tidak berubah sejak v0.3.0.
+- Aplikasi desktop kini login sendiri ke server yang punya batas peringatan, tanpa pernah menampilkan prompt.
+  Matikan di **Settings → Alerts** bila tidak diinginkan.
 
 ## Unduh
 
