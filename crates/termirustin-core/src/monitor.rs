@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 
+use crate::keys::posix;
+
 /// One remote command that prints everything a snapshot needs, separated by
 /// marker lines. It only reads files and runs `df`, `nproc` and `hostname`.
 pub const SNAPSHOT_COMMAND: &str = "LC_ALL=C; \
@@ -433,7 +435,7 @@ impl Metrics {
 
 /// Take one snapshot over an SSH session.
 pub async fn sample(session: &crate::SshSession) -> Result<Snapshot> {
-    let out = session.exec(SNAPSHOT_COMMAND).await?;
+    let out = session.exec(&posix(SNAPSHOT_COMMAND)).await?;
     Snapshot::parse(&out.stdout_str()).context("the server does not look like Linux (no /proc)")
 }
 
@@ -604,7 +606,7 @@ echo "virt=$(systemd-detect-virt 2>/dev/null)"
 
 /// Read the server's OS, kernel, CPU and memory size (one exec, read-only).
 pub async fn specs(session: &crate::SshSession) -> Result<Specs> {
-    let out = session.exec(SPECS_SCRIPT).await?;
+    let out = session.exec(&posix(SPECS_SCRIPT)).await?;
     Ok(parse_specs(&String::from_utf8_lossy(&out.stdout)))
 }
 
@@ -633,6 +635,27 @@ pub fn parse_specs(text: &str) -> Specs {
 
 #[cfg(test)]
 mod specs_tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn asks_any_login_shell() {
+        for shell in ["sh", "bash", "zsh", "fish"] {
+            let run = |script: &str| {
+                let out = std::process::Command::new(shell)
+                    .args(["-c", &super::posix(script)])
+                    .output();
+                // Not every shell is installed everywhere.
+                out.ok().map(|o| String::from_utf8(o.stdout).unwrap())
+            };
+            let Some(text) = run(super::SNAPSHOT_COMMAND) else {
+                continue;
+            };
+            let s = super::Snapshot::parse(&text).unwrap_or_else(|e| panic!("{shell}: {e:#}"));
+            assert!(s.cpu.total > 0 && s.mem_total_kb > 0, "{shell}");
+            let specs = super::parse_specs(&run(super::SPECS_SCRIPT).unwrap());
+            assert!(!specs.os_name.is_empty(), "{shell}: {specs:?}");
+        }
+    }
+
     #[test]
     fn parses_specs() {
         let s = super::parse_specs(

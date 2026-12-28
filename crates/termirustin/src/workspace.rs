@@ -41,7 +41,7 @@ use termirustin_core::forward::{self, Forward, Tunnel};
 use termirustin_core::recording::Recorder;
 use termirustin_core::snippets::{self, History, LineCapture, Snippets};
 use termirustin_core::ssh::refused;
-use termirustin_core::{Connection, SshSession, Store, ai};
+use termirustin_core::{Connection, SshSession, Store, ai, keys};
 
 const SCROLLBACK: usize = 5000;
 /// How long to try to get a lost connection back.
@@ -1435,7 +1435,9 @@ impl Workspace {
             if let Some(s) = session
                 && let Ok(out) = s
                     .exec_timeout(
-                        "uname -srm; (. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\")",
+                        &keys::posix(
+                            "uname -srm; (. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\")",
+                        ),
                         Duration::from_secs(5),
                     )
                     .await

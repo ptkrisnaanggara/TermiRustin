@@ -55,6 +55,22 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// `script`, which is for a POSIX shell, as a command for any login shell:
+/// fish does not understand `VAR=x`, `if …; then` or `{ …; }`. Within its
+/// single quotes a backslash also means something, so those stay outside.
+pub fn posix(script: &str) -> String {
+    let mut out = String::from("sh -c '");
+    for c in script.chars() {
+        match c {
+            '\'' => out.push_str(r"'\''"),
+            '\\' => out.push_str(r"'\\'"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// The remote command that appends `pubkey` to `~/.ssh/authorized_keys`
 /// unless it is already there, with the permissions sshd requires. A file
 /// that does not end with a newline gets one first, so the new key is never
@@ -72,7 +88,7 @@ pub fn install_command(pubkey: &str) -> String {
 
 /// Install a public key for the logged-in user.
 pub async fn install(session: &SshSession, pubkey: &str) -> Result<()> {
-    let out = session.exec(&install_command(pubkey)).await?;
+    let out = session.exec(&posix(&install_command(pubkey))).await?;
     if !out.success() {
         bail!("installing the key failed: {}", out.stderr_str().trim());
     }
@@ -126,6 +142,35 @@ mod tests {
         assert_eq!(run("ssh-ed25519 A a"), both);
         assert_eq!(run("ssh-ed25519 A a"), both, "not added twice");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn posix_scripts_name_their_shell() {
+        assert_eq!(posix("A=1; echo"), "sh -c 'A=1; echo'");
+        assert_eq!(posix(r"a'\b"), r"sh -c 'a'\'''\\'b'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installs_with_any_login_shell() {
+        let key = r"ssh-ed25519 A me's \n key\";
+        for shell in ["sh", "bash", "zsh", "fish"] {
+            let home =
+                std::env::temp_dir().join(format!("trs-install-{shell}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let done = std::process::Command::new(shell)
+                .args(["-c", &posix(&install_command(key))])
+                .env("HOME", &home)
+                .status();
+            // Not every shell is installed everywhere.
+            if let Ok(status) = done {
+                assert!(status.success(), "{shell}");
+                let file = std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
+                assert_eq!(file, format!("{key}\n"), "{shell}");
+            }
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     #[test]

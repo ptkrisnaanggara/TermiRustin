@@ -1397,7 +1397,7 @@ async fn ai_cmd(store: &Store, action: AiCmd) -> Result<()> {
                     let conn = store.resolve(target)?;
                     let s = connect(store, &conn).await?;
                     // Tell the model what it is targeting.
-                    let info = s.exec("uname -sr; (. /etc/os-release 2>/dev/null && echo $PRETTY_NAME); echo $SHELL").await?;
+                    let info = s.exec(&keys::posix("uname -sr; (. /etc/os-release 2>/dev/null && echo $PRETTY_NAME); echo $SHELL")).await?;
                     ctx.system = Some(
                         info.stdout_str()
                             .split_whitespace()

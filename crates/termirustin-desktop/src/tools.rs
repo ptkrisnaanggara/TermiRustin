@@ -1119,7 +1119,9 @@ async fn ai_context(app: &AppHandle, name: Option<&str>) -> ai::AiContext {
             .cloned()
         && let Ok(out) = s
             .exec_timeout(
-                "uname -srm; (. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\")",
+                &keys::posix(
+                    "uname -srm; (. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\")",
+                ),
                 Duration::from_secs(5),
             )
             .await
