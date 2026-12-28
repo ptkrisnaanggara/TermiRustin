@@ -376,7 +376,7 @@ fn webhook_body(url: &Url, event: &Event, line: &str) -> Value {
                 .replace('>', "&gt;");
             json!({ "text": line })
         }
-        "discord.com" | "discordapp.com" => {
+        "discord.com" | "canary.discord.com" | "ptb.discord.com" | "discordapp.com" => {
             json!({ "content": line, "allowed_mentions": { "parse": [] } })
         }
         _ => json!({
@@ -471,10 +471,14 @@ mod tests {
             body("https://hooks.slack.com/services/x"),
             json!({ "text": "⚠ web: Disk /&lt;a&gt;  is at 93%" })
         );
-        assert_eq!(
-            body("https://discord.com/api/webhooks/x")["content"],
-            "⚠ web: Disk /<a>  is at 93%"
-        );
+        // The test versions of the app give addresses of their own.
+        for host in ["discord.com", "canary.discord.com", "ptb.discord.com"] {
+            assert_eq!(
+                body(&format!("https://{host}/api/webhooks/x"))["content"],
+                "⚠ web: Disk /<a>  is at 93%",
+                "{host}"
+            );
+        }
         let other = body("http://10.0.0.1/hook");
         assert_eq!(other["server"], "web");
         assert_eq!(other["raised"], true);
