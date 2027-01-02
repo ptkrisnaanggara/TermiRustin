@@ -1,13 +1,12 @@
 Rilis TermiRustin: aplikasi desktop (Tauri) dan CLI/TUI `termirustin` untuk Linux, macOS, dan Windows.
 
-## Yang baru di v0.4.1
+## Yang baru di v0.4.2
 
 **Perbaikan**
 
-- Server yang shell login-nya **fish**: monitor, peringatan, riwayat metrik, info sistem, dan `key install`
-  gagal karena perintahnya hanya dimengerti shell POSIX. Kini semuanya berjalan.
-- Peringatan ke webhook Discord dari aplikasi versi PTB atau Canary (`ptb.discord.com`, `canary.discord.com`)
-  ditolak Discord. Kini terkirim seperti webhook Discord biasa.
+- Server yang memakai **sudo-rs** (bawaan Ubuntu sejak 25.10): start, stop, restart, dan pengaturan nyala saat
+  boot di halaman **Services** dan `termirustin service` langsung gagal tanpa menanyakan password. Kini
+  passwordnya ditanyakan, dan ditanyakan lagi bila salah.
 
 ## Unduh
 
