@@ -19,7 +19,7 @@ use termirustin_core::alerts::Watch;
 use termirustin_core::forward::Tunnel;
 use termirustin_core::recording::{self, Recorder};
 use termirustin_core::snippets::{self, History, LineCapture};
-use termirustin_core::ssh::{ConnectOptions, Prompter};
+use termirustin_core::ssh::{ConnectOptions, Prompter, Unattended};
 use termirustin_core::zmodem::{self, Direction};
 use termirustin_core::{Connection, SshSession, Store, crypto, paths};
 
@@ -109,7 +109,8 @@ pub struct AppState {
     pub watches: Mutex<HashMap<String, Watch>>,
     /// Limits or settings changed: the background checks look again.
     pub alerts_changed: tokio::sync::Notify,
-    /// Service logs being followed, by the window's number for them.
+    /// Service logs being followed and commands running on many servers, by
+    /// the window's number for them.
     pub followed: Mutex<HashMap<u64, tauri::async_runtime::JoinHandle<()>>>,
     pub monitor_prev:
         Mutex<HashMap<String, (termirustin_core::monitor::Snapshot, std::time::Instant)>>,
@@ -219,6 +220,24 @@ pub async fn open_session(state: &AppState, name: &str) -> R<Option<Arc<SshSessi
 
 /// The shared connection to a saved server, connecting when needed.
 pub async fn session(app: &AppHandle, name: &str) -> R<Arc<SshSession>> {
+    session_with(app, name, Arc::new(GuiPrompter { app: app.clone() })).await
+}
+
+/// The same, but None if it would have to ask the user something.
+pub async fn session_unasked(app: &AppHandle, name: &str) -> R<Option<Arc<SshSession>>> {
+    let prompter = Arc::new(Unattended::default());
+    match session_with(app, name, prompter.clone()).await {
+        Ok(s) => Ok(Some(s)),
+        Err(_) if prompter.was_asked() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn session_with(
+    app: &AppHandle,
+    name: &str,
+    prompter: Arc<dyn Prompter>,
+) -> R<Arc<SshSession>> {
     let state = app.state::<AppState>();
     if let Some(s) = open_session(&state, name).await? {
         return Ok(s);
@@ -239,7 +258,6 @@ pub async fn session(app: &AppHandle, name: &str) -> R<Arc<SshSession>> {
         .get(name)
         .cloned()
         .ok_or_else(|| format!("no saved connection named '{name}'"))?;
-    let prompter = Arc::new(GuiPrompter { app: app.clone() });
     let session = Arc::new(
         SshSession::connect(&conn, &store, &ConnectOptions::default(), prompter)
             .await

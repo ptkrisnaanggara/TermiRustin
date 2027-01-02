@@ -132,6 +132,7 @@ const ICONS = {
   terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 10 3 2.5L7 15M12.5 15H17"/>',
   folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/>',
   gears: '<rect x="4" y="4" width="16" height="5" rx="1.5"/><path d="m5 13 4 2.5L5 18zM12 13.5h8M12 17.5h8"/>',
+  fan: '<circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7.2 12H17M7 11l10-5M7 13l10 5"/>',
   box: '<path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>',
   scroll: '<path d="M7 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M9 9h6M9 13h6M9 17h3"/>',
   activity: '<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>',
@@ -491,6 +492,7 @@ const NAV = {
     ["files", "Files", "folder"],
     ["containers", "Containers", "box"],
     ["services", "Services", "gears"],
+    ["many", "Run on Many", "fan"],
   ],
   more: [
     ["logs", "Logs", "scroll"],
@@ -1990,15 +1992,16 @@ sections.services = {
   },
 };
 
+let following = 0; // the last id used with stop_following
+
 /** A service's log, live until the dialog is closed. */
-let followedLogs = 0;
 async function followLog(name, unit) {
-  const id = ++followedLogs;
+  const id = ++following;
   const MAX = 400000; // characters kept
   const out = h("pre", { class: "out" }, "");
   let open = true;
   modal({ title: `Logs · ${unit}`, wide: true, body: h("div", {}, out, h("div", { class: "hint", style: "margin-top:6px" }, "New lines appear as they are written.")),
-    buttons: [{ label: "Close", class: "primary" }], onClose: () => { open = false; call("service_logs_stop", { id }).catch(() => {}); } });
+    buttons: [{ label: "Close", class: "primary" }], onClose: () => { open = false; call("stop_following", { id }).catch(() => {}); } });
   const onText = new T.core.Channel();
   onText.onmessage = (text) => {
     if (!open) return;
@@ -2010,8 +2013,168 @@ async function followLog(name, unit) {
   };
   try { await call("service_logs", { name, unit, id, onText }); } catch (e) { out.append(e.message); }
   // Closed while it was still connecting.
-  if (!open) call("service_logs_stop", { id }).catch(() => {});
+  if (!open) call("stop_following", { id }).catch(() => {});
 }
+
+// ---------- one command on many servers ----------
+
+sections.many = {
+  picked: new Set(),
+  run: null, // the last run: { id, servers: Map(name → row), over }
+  els: null,
+
+  show() {
+    head([icon("fan", "lg"), "Run on Many"]);
+    if (!this.els) this.build();
+    for (const n of this.picked) if (!conn(n)) this.picked.delete(n);
+    this.render();
+  },
+
+  // Built once: what was typed and the results stay while other pages are open.
+  build() {
+    const command = h("textarea", { rows: "3", spellcheck: "false", placeholder: "uptime", "aria-label": "Command", style: "width:100%;font-family:var(--mono);resize:vertical" });
+    command.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.start(); }
+    });
+    const e = this.els = {
+      command, quick: h("div", { class: "row" }), servers: h("div", { class: "many-servers" }), count: h("span", { class: "faint" }),
+      go: h("button", { class: "primary", onclick: () => this.start() }), stop: h("button", { class: "danger", onclick: () => this.stop() }, "Stop"), results: h("div"),
+    };
+    fill(view("many"), h("div", { class: "page narrow" },
+      h("div", { class: "card" }, h("div", { class: "card-head" }, icon("server"), h("h2", {}, "Servers"), h("span", { class: "spacer" }), e.count), e.quick, e.servers),
+      h("div", { class: "card" }, h("div", { class: "card-head" }, icon("terminal"), h("h2", {}, "Command")), command,
+        h("div", { class: "row", style: "margin-top:10px" }, e.go, e.stop, h("button", { onclick: () => this.snippet() }, icon("code"), "Snippet"),
+          h("span", { class: "hint" }, `${isMac ? "⌘" : "Ctrl"}+Enter runs it. Nobody can type an answer, so sudo works only where it asks for no password.`))),
+      e.results));
+  },
+
+  render() {
+    const e = this.els;
+    const busy = !!this.run && !this.run.over;
+    const toggle = (names, on) => { for (const n of names) on ? this.picked.add(n) : this.picked.delete(n); this.render(); };
+    const chip = (label, names) => {
+      const on = names.every((n) => this.picked.has(n));
+      return h("button", { class: "small" + (on ? " active" : ""), "aria-pressed": String(on), onclick: () => toggle(names, !on) }, `${label} (${names.length})`);
+    };
+    const named = (values, of) => [...new Set(values)].sort().map((v) => [v, state.conns.filter((c) => of(c).includes(v)).map((c) => c.name)]);
+    const groups = named(state.conns.map((c) => c.group).filter(Boolean), (c) => [c.group]);
+    const tags = named(state.conns.flatMap((c) => c.tags || []), (c) => c.tags || []);
+    fill(e.quick, state.conns.length ? chip("All", state.conns.map((c) => c.name)) : null, groups.map(([g, n]) => chip(g, n)), tags.map(([t, n]) => chip("#" + t, n)));
+    fill(e.servers, state.conns.length ? state.conns.map((c) => h("label", { title: c.destination },
+      h("input", { type: "checkbox", checked: this.picked.has(c.name), onchange: (ev) => {
+        ev.target.checked ? this.picked.add(c.name) : this.picked.delete(c.name);
+        this.render();
+        // The list was drawn again: the keyboard stays where it was.
+        const box = [...e.servers.querySelectorAll("input")][state.conns.indexOf(c)];
+        if (box) box.focus();
+      } }), h("span", {}, c.name))) : h("div", { class: "empty" }, "No connections yet."));
+    const n = this.picked.size;
+    fill(e.count, `${n} selected`);
+    fill(e.go, icon("play"), n ? `Run on ${n} server${n === 1 ? "" : "s"}` : "Run");
+    e.go.disabled = busy || !n;
+    e.stop.hidden = !busy;
+    this.summary();
+  },
+
+  async snippet() {
+    try {
+      const items = (await call("snippets_list")).map((s) => ({ label: s.name + (s.description ? ` — ${s.description}` : ""), second: s.command, value: s.command }));
+      const cmd = await pick({ title: "Snippets", items });
+      const text = cmd ? await fillSnippet(cmd) : null;
+      if (text !== null) this.els.command.value = text;
+    } catch (e) { toast(e.message, "bad"); }
+    this.els.command.focus();
+  },
+
+  async start() {
+    const command = this.els.command.value.trim();
+    const names = state.conns.map((c) => c.name).filter((n) => this.picked.has(n));
+    if ((this.run && !this.run.over) || !names.length) return;
+    if (!command) { toast("Type a command first.", "bad"); this.els.command.focus(); return; }
+    const before = this.run;
+    const run = { id: ++following, over: false, stopped: false, command, servers: new Map(names.map((n) => [n, this.row(n)])) };
+    this.run = run; // from here on a second click does nothing
+    const send = (sure) => {
+      const onEvent = new T.core.Channel(); // good for one call only
+      onEvent.onmessage = (ev) => this.on(run, ev);
+      return call("run_many", { names, command, sure, id: run.id, onEvent });
+    };
+    try {
+      const why = await send(false);
+      if (why) {
+        const yes = await dialog.ask(`This command ${why}:\n\n${command}\n\nRun it on ${names.length === 1 ? names[0] : `all ${names.length} servers: ${names.join(", ")}`}?`, { title: "Run on many servers", kind: "warning" });
+        if (!yes) { run.over = true; this.run = before; return this.render(); }
+        await send(true);
+      }
+    } catch (e) {
+      run.over = true;
+      this.run = before;
+      toast(e.message, "bad");
+      return this.render();
+    }
+    fill(this.els.results, h("div", { class: "row many-sum" }), [...run.servers.values()].map((r) => r.el));
+    this.render();
+  },
+
+  row(name) {
+    const pill = h("span", { class: "pill plain" }, "Waiting");
+    const out = h("pre", { class: "out" });
+    return { pill, out, state: "waiting", el: h("details", { class: "card many-row", "data-server": name }, h("summary", {}, h("b", {}, name), pill), out) };
+  },
+
+  set(r, st, label, cls) {
+    r.state = st;
+    r.pill.className = "pill " + cls;
+    fill(r.pill, label);
+  },
+
+  on(run, ev) {
+    const r = run.servers.get(ev.name);
+    if (!r || run.stopped) return;
+    if (ev.kind === "started") this.set(r, "running", "Running", "info");
+    else if (ev.kind === "asking") this.set(r, "asking", "Needs you to log in", "warn");
+    else if (ev.kind === "output") { r.out.append(ev.text); r.el.open = r.el.open || !r.seen; r.seen = true; }
+    else {
+      const ok = ev.code === 0;
+      this.set(r, ok ? "ok" : "failed", ok ? "Done" : ev.error ? "Failed" : ev.code === null ? "Ended without an exit status" : `Exit status ${ev.code}`, ok ? "ok" : "bad");
+      if (ev.error) { r.out.append(ev.error); r.el.open = true; }
+      else if (!r.seen) r.out.append(h("span", { class: "faint" }, "No output."));
+      if ([...run.servers.values()].every((x) => x.state === "ok" || x.state === "failed")) this.finish(run);
+      else this.summary();
+    }
+  },
+
+  finish(run) {
+    run.over = true;
+    call("stop_following", { id: run.id }).catch(() => {});
+    syncConnected();
+    this.render();
+  },
+
+  stop() {
+    const run = this.run;
+    if (!run || run.over) return;
+    run.stopped = true;
+    for (const r of run.servers.values()) if (r.state !== "ok" && r.state !== "failed") this.set(r, "stopped", "Stopped", "plain");
+    this.finish(run);
+  },
+
+  summary() {
+    const el = this.els.results.querySelector(".many-sum");
+    if (!el || !this.run) return;
+    const rows = [...this.run.servers];
+    const n = (st) => rows.filter(([, r]) => r.state === st).length;
+    const failed = rows.filter(([, r]) => r.state === "failed").map(([name]) => name).filter(conn);
+    const open = rows.some(([, r]) => r.el.open);
+    fill(el, h("b", { class: "mono many-cmd" }, this.run.command),
+      h("span", { class: "pill ok" }, `${n("ok")} of ${rows.length} succeeded`),
+      n("failed") ? h("span", { class: "pill bad" }, `${n("failed")} failed`) : null,
+      n("stopped") ? h("span", { class: "pill plain" }, `${n("stopped")} stopped`) : null,
+      h("span", { class: "spacer" }),
+      this.run.over && failed.length ? h("button", { class: "small", onclick: () => { this.picked = new Set(failed); this.render(); } }, "Select only the failed") : null,
+      h("button", { class: "small", onclick: () => { for (const [, r] of rows) r.el.open = !open; this.summary(); } }, open ? "Collapse all" : "Expand all"));
+  },
+};
 
 // ---------- containers ----------
 

@@ -8,16 +8,16 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use termirustin_core::access::AgentAccess;
+use termirustin_core::access::{self, AgentAccess};
 use termirustin_core::alerts::Alerts;
 use termirustin_core::forward::{self, Forward, Tunnel};
 use termirustin_core::snippets::{self, History, Snippet, Snippets};
 use termirustin_core::{
-    Connection, agents, ai, audit, authlog, crypto, docker, keys, metrics, monitor, netcheck,
+    Connection, agents, ai, audit, authlog, crypto, docker, keys, many, metrics, monitor, netcheck,
     paths, recording, secrets, services, sftp, sshconfig, sync, traffic,
 };
 
-use crate::term::{AppState, R, err, find, load_store, session};
+use crate::term::{AppState, R, err, find, load_store, session, session_unasked};
 
 // ---------- connections ----------
 
@@ -966,7 +966,7 @@ pub struct ServiceDone {
     warning: Option<&'static str>,
 }
 
-/// A service's log and what is added to it, until `service_logs_stop` with
+/// A service's log and what is added to it, until `stop_following` with
 /// the same id, which the window chooses.
 #[tauri::command]
 pub async fn service_logs(
@@ -1005,11 +1005,64 @@ pub async fn service_logs(
     Ok(())
 }
 
+/// Also ends `run_many`.
 #[tauri::command]
-pub fn service_logs_stop(state: State<'_, AppState>, id: u64) {
+pub fn stop_following(state: State<'_, AppState>, id: u64) {
     if let Some(task) = state.followed.lock().unwrap().remove(&id) {
         task.abort();
     }
+}
+
+// ---------- one command on many servers ----------
+
+#[derive(Serialize)]
+pub struct ManyEvent {
+    name: String,
+    #[serde(flatten)]
+    progress: many::Progress,
+}
+
+/// Starts `command` on all of `names`; `stop_following` with the same id, which
+/// the window chooses, stops it. Returns why it was not started, unless the
+/// user is `sure`.
+#[tauri::command]
+pub async fn run_many(
+    app: AppHandle,
+    names: Vec<String>,
+    command: String,
+    sure: bool,
+    id: u64,
+    on_event: Channel<ManyEvent>,
+) -> R<Option<&'static str>> {
+    if !sure && let Some(why) = access::dangerous(&command) {
+        return Ok(Some(why));
+    }
+    let opener = app.clone();
+    let open = move |name: String, ask: bool| {
+        let app = opener.clone();
+        async move {
+            let session = if ask {
+                session(&app, &name).await.map(Some)
+            } else {
+                session_unasked(&app, &name).await
+            };
+            session.map_err(anyhow::Error::msg)
+        }
+    };
+    let task = tauri::async_runtime::spawn(async move {
+        many::run(names, &command, open, move |name, progress| {
+            let _ = on_event.send(ManyEvent {
+                name: name.to_string(),
+                progress,
+            });
+        })
+        .await;
+    });
+    let state = app.state::<AppState>();
+    if let Some(old) = state.followed.lock().unwrap().insert(id, task) {
+        old.abort();
+    }
+    Ok(None)
 }
 
 // ---------- security & network ----------

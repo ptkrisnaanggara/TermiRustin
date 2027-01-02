@@ -111,7 +111,7 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
 | ![Split view: dua terminal berdampingan](docs/screenshots/split-view.png) | ![Halaman About: author, lisensi, syarat penggunaan, privasi](docs/screenshots/about.png) |
 | **Split view**: dua terminal berdampingan | **About**: author, lisensi, syarat penggunaan, privasi |
 
-- **Navigasi**: Connections, Terminal, Files, Containers, Services; di bagian *More*: Logs, Network Monitor,
+- **Navigasi**: Connections, Terminal, Files, Containers, Services, Run on Many; di bagian *More*: Logs, Network Monitor,
   Security, Keys, Snippets, AI Agents, Sync, Settings, About.
 - **Daftar koneksi**: kartu per server dengan badge OS, status *Live*, CPU/memori ringkas, Favorites di atas,
   pencarian (`Ctrl/⌘F`). Tambah koneksi lewat form, atau impor `~/.ssh/config`.
@@ -146,6 +146,9 @@ dengan CLI, jadi keduanya bisa dipakai bergantian. Tampilannya bergaya aplikasi 
   **Security** (audit log SSH), **Network Monitor** (grafik 1 jam / 24 jam / 7 hari).
 - **Services**: layanan systemd dengan yang gagal di atas, start/stop/restart, nyala saat boot, dan log yang
   mengalir langsung.
+- **Run on Many**: satu perintah di banyak server sekaligus (8 berjalan bersamaan). Pilih per server, grup, atau
+  tag; keluaran tampil langsung per server, dengan tombol Stop dan pilih ulang yang gagal. Server yang perlu
+  password ditanyakan satu per satu, dan perintah yang tampak merusak dikonfirmasi dulu.
 - **Logs**: rekaman terenkripsi dikelompokkan per tanggal, pemutar dengan play/pause, geser waktu,
   kecepatan 1–8×, lewati jeda; cari teks di semua rekaman.
 - **Keys**: daftar key di `~/.ssh` dengan jenis dan fingerprint SHA-256, koneksi yang memakainya,
