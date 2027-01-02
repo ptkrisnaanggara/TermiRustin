@@ -218,9 +218,14 @@ pub async fn act(
 
 fn sudo_wants(stderr: &str) -> Option<Outcome> {
     let says = |t: &str| stderr.contains(t);
-    if says("Sorry, try again") || says("incorrect password") || says("no password was provided") {
+    if says("Sorry, try again")
+        || says("incorrect password")
+        || says("no password was provided")
+        // sudo-rs
+        || says("Authentication failed, try again")
+    {
         Some(Outcome::Wrong)
-    } else if says("a password is required") {
+    } else if says("a password is required") || says("interactive authentication is required") {
         Some(Outcome::Password)
     } else {
         None
@@ -284,6 +289,17 @@ mod tests {
             ),
             Some(Outcome::Wrong)
         );
+        // sudo-rs, the sudo of Ubuntu since 25.10.
+        assert_eq!(
+            sudo_wants("sudo: interactive authentication is required\n"),
+            Some(Outcome::Password)
+        );
+        for wrong in [
+            "sudo: Authentication failed, try again.\nsudo: Authentication required but not attempted",
+            "sudo: Authentication failed, try again.\nsudo-rs: Maximum 3 incorrect authentication attempts",
+        ] {
+            assert_eq!(sudo_wants(wrong), Some(Outcome::Wrong), "{wrong}");
+        }
         assert_eq!(
             sudo_wants("Failed to start x.service: Unit not found."),
             None
